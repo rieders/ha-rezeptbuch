@@ -87,6 +87,7 @@ export interface Annotation {
 
 export interface HistoryEntry {
   id: number;
+  photo_url: string | null;
   cooked_at: string | null;
   stars: number | null;
   comment: string | null;
@@ -124,7 +125,8 @@ export interface Recipe {
   versions: VersionInfo[];
   categories: { id: number; name: string; path: string[] }[];
   tags: string[];
-  images: { id: number; kind: string; url: string | null }[];
+  image: string | null;
+  images: RecipeImage[];
   annotations: Annotation[];
   stats: {
     avg_stars: number | null;
@@ -134,6 +136,14 @@ export interface Recipe {
     per_user: { user_id: string; user_name: string | null; avg_stars: number | null; rating_count: number }[];
   };
   history: HistoryEntry[];
+}
+
+export interface RecipeImage {
+  id: number;
+  kind: "cover" | "source_photo" | "cook_photo";
+  path: string;
+  position: number;
+  url: string | null;
 }
 
 export interface DiffEntry<T> {
@@ -151,15 +161,26 @@ export interface VersionDiff {
   has_changes: boolean;
 }
 
+export interface DraftImage {
+  path: string;
+  url: string | null;
+}
+
 export interface Draft {
   id: number;
   source_type: "url" | "photo" | "manual";
+  /** pending = Fotos hochgeladen, noch nicht von der KI ausgewertet */
+  status: "pending" | "recognized";
+  last_error: string | null;
+  pages: DraftImage[];
+  dish_photo: { path: string; box: Box } | null;
+  no_cover: boolean;
   created: string;
   title: string;
   description: string;
   source_url: string | null;
   image: string | null;
-  images: { path: string; url: string | null }[];
+  images: DraftImage[];
   version: VersionData;
   ingredient_lines: string[];
   step_lines: string[];
@@ -174,7 +195,12 @@ export interface PanelInfo {
   is_admin: boolean;
   default_servings: number;
   ai_task_available: boolean;
+  ai_task_entity: string | null;
+  ai_task_problem: string | null;
 }
+
+/** Bildausschnitt: links, oben, rechts, unten als Anteile 0–1. */
+export type Box = [number, number, number, number];
 
 export interface ApiError {
   code: string;

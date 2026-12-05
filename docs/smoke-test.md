@@ -81,8 +81,25 @@ Bei jedem Punkt nebenbei prüfen: kein roter Fehler-Toast im Panel, keine Fehler
       korrigieren → **Entwurf speichern** → **Als Rezept übernehmen**.
 - [ ] Dasselbe mit einer **Kochbuchseite**, gern als Doppelseite mit 2 Fotos; Reihenfolge
       mit „Nach oben/unten“ testen.
-- [ ] Auf dem Tablet/Handy: **Kamera** direkt aus dem Panel nutzen.
+- [ ] Auf dem Tablet/Handy: **Foto aufnehmen** direkt aus dem Panel nutzen (siehe Hinweis unten).
+- [ ] Nach dem Übernehmen: Rezept hat ein **Titelbild** (erste Seite), in der Rezeptansicht
+      steht die **Originalvorlage**; antippen → Vollbild, mit zwei Fingern zoomen.
+- [ ] Im Entwurf **Zuschneiden …** bzw. **Eigenes Bild hochladen** fürs Titelbild testen;
+      zeigt die Seite ein Foto des Gerichts, schlägt die KI den Ausschnitt vor.
+- [ ] Fotos hochladen, Panel schließen, wieder öffnen → „Unvollendeter Import – fortsetzen?“.
 - [ ] Bitte notieren: Welche KI (Anbieter/Modell)? Wie lange dauerte die Auswertung?
+
+> **Android / Companion-App: Foto weg nach der Aufnahme?**
+> Android beendet die Companion-App manchmal, solange die Kamera-App im Vordergrund ist
+> (wenig Arbeitsspeicher, Akku-Optimierung). Dann landet man nach der Aufnahme auf dem
+> Startbildschirm von HA und das gerade aufgenommene Foto ist verloren. Abhilfe:
+> - **Aus Galerie wählen** ist der verlässliche Weg: Foto mit der normalen Kamera-App machen,
+>   dann im Panel über die Galerie hinzufügen.
+> - Seiten, die schon hochgeladen sind, bleiben erhalten (sie werden sofort als Entwurf
+>   gespeichert); beim nächsten Öffnen bietet das Panel „Fortsetzen“ an, alle offenen
+>   Entwürfe stehen außerdem unter **Entwürfe**.
+> - Akku-Optimierung für die Companion-App abschalten: *Einstellungen → Apps → Home Assistant
+>   → Akku → Nicht eingeschränkt* (Bezeichnungen je nach Hersteller unterschiedlich).
 
 ### Rezept bearbeiten → neue Version + Diff
 - [ ] ⚠️ **Noch nicht im Panel (kommt mit Schritt 7b, siehe `PLAN.md`).** Das Backend kann Versionen anlegen, aber das Panel hat

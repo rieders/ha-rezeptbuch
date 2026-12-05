@@ -1,13 +1,28 @@
-import { mdiArrowLeft, mdiCartPlus, mdiDelete, mdiMinus, mdiOpenInNew, mdiPlus, mdiTimerOutline } from "@mdi/js";
+import {
+  mdiArrowLeft,
+  mdiCartPlus,
+  mdiCrop,
+  mdiDelete,
+  mdiImageEdit,
+  mdiImagePlus,
+  mdiImageRemove,
+  mdiMinus,
+  mdiOpenInNew,
+  mdiPlus,
+  mdiTimerOutline,
+} from "@mdi/js";
 import { LitElement, css, html, nothing } from "lit";
+import "../components/rb-cropper";
 import "../components/rb-icon";
+import "../components/rb-lightbox";
 import "../components/rb-stars";
 import type { PanelContext } from "../context";
 import { formatClock, formatDate, formatMinutes, formatNumber } from "../format";
 import { errorText } from "../i18n";
-import { shared } from "../styles";
+import { downscale } from "../image";
+import { dialogStyles, shared } from "../styles";
 import { timerStore } from "../timers";
-import type { Annotation, Recipe, VersionDiff } from "../types";
+import type { Annotation, Box, Recipe, RecipeImage, VersionDiff } from "../types";
 import "./diff-view";
 
 export class RbRecipeView extends LitElement {
@@ -27,6 +42,10 @@ export class RbRecipeView extends LitElement {
     _note: { state: true },
     _confirmDelete: { state: true },
     _busy: { state: true },
+    _lightbox: { state: true },
+    _coverDialog: { state: true },
+    _coverPick: { state: true },
+    _crop: { state: true },
   };
   declare ctx: PanelContext;
   declare recipeId: number;
@@ -43,6 +62,10 @@ export class RbRecipeView extends LitElement {
   declare _note: string;
   declare _confirmDelete: boolean;
   declare _busy: boolean;
+  declare _lightbox: { images: { url: string | null; label?: string }[]; index: number } | null;
+  declare _coverDialog: boolean;
+  declare _coverPick: RecipeImage | null;
+  declare _crop: RecipeImage | null;
 
   constructor() {
     super();
@@ -59,6 +82,10 @@ export class RbRecipeView extends LitElement {
     this._note = "";
     this._confirmDelete = false;
     this._busy = false;
+    this._lightbox = null;
+    this._coverDialog = false;
+    this._coverPick = null;
+    this._crop = null;
   }
 
   override updated(changed: Map<string, unknown>): void {
@@ -123,8 +150,36 @@ export class RbRecipeView extends LitElement {
     }
   }
 
+  private sourcePhotos(r: Recipe): RecipeImage[] {
+    return r.images.filter((i) => i.kind === "source_photo").sort((a, b) => a.position - b.position);
+  }
+
+  private async setCover(path: string | null, crop?: Box) {
+    const r = this._recipe;
+    if (!r) return;
+    await this.run(async () => {
+      await this.ctx.api.setRecipeCover(r.id, path, crop);
+      this._coverDialog = false;
+      await this.load();
+    }, this.ctx.t("recipe.cover_saved"));
+  }
+
+  private async uploadCover(e: Event) {
+    const r = this._recipe;
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!r || !file) return;
+    await this.run(async () => {
+      await this.ctx.api.uploadImage("recipe_cover", r.id, await downscale(file));
+      this._coverDialog = false;
+      await this.load();
+    }, this.ctx.t("recipe.cover_saved"));
+  }
+
   static override styles = [
     shared,
+    dialogStyles,
     css`
       .top {
         display: flex;
@@ -230,6 +285,64 @@ export class RbRecipeView extends LitElement {
         width: auto;
         min-width: 200px;
       }
+      .hero-wrap {
+        position: relative;
+      }
+      .hero-wrap .edit-cover {
+        position: absolute;
+        right: 8px;
+        bottom: 20px;
+        background: rgba(0, 0, 0, 0.55);
+        color: #fff;
+        border-color: transparent;
+      }
+      .hero {
+        cursor: zoom-in;
+      }
+      .thumbs {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .thumbs button {
+        padding: 0;
+        border-radius: 8px;
+        overflow: hidden;
+        min-height: 0;
+      }
+      .thumbs img {
+        height: 110px;
+        width: auto;
+        display: block;
+      }
+      .cover-pick {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+        gap: 8px;
+      }
+      .cover-pick button {
+        padding: 0;
+        border-radius: 8px;
+        overflow: hidden;
+        aspect-ratio: 1;
+      }
+      .cover-pick button[aria-pressed="true"] {
+        outline: 3px solid var(--primary-color);
+        outline-offset: 2px;
+      }
+      .cover-pick img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+      input[type="file"] {
+        display: none;
+      }
+      label.btn {
+        margin: 0;
+        font-size: 1rem;
+        color: var(--primary-text-color);
+      }
     `,
   ];
 
@@ -262,7 +375,23 @@ export class RbRecipeView extends LitElement {
             </button>`
           : nothing}
       </div>
-      ${r.image_url ? html`<img class="hero" src=${r.image_url} alt="" />` : nothing}
+      ${r.image_url
+        ? html`<div class="hero-wrap">
+            <img
+              class="hero"
+              src=${r.image_url}
+              alt=""
+              @click=${() => (this._lightbox = { images: [{ url: r.image_url, label: r.title }], index: 0 })}
+            />
+            <button class="edit-cover" @click=${() => (this._coverDialog = true)}>
+              <rb-icon .path=${mdiImageEdit}></rb-icon><span>${t("recipe.change_cover")}</span>
+            </button>
+          </div>`
+        : html`<div class="row">
+            <button @click=${() => (this._coverDialog = true)}>
+              <rb-icon .path=${mdiImagePlus}></rb-icon>${t("recipe.add_cover")}
+            </button>
+          </div>`}
       ${r.description ? html`<p>${r.description}</p>` : nothing}
       <div class="row muted">
         ${data.prep_time ? html`<span>${t("recipe.prep")}: ${formatMinutes(t, data.prep_time)}</span>` : nothing}
@@ -289,11 +418,97 @@ export class RbRecipeView extends LitElement {
           ${this.renderSteps(r)}
         </div>
       </div>
+      ${this.renderOriginal(r)}
       <div class="layout section">
         <div class="card">${this.renderNotes(r)}</div>
         <div class="card">${this.renderRatings(r)}</div>
       </div>
+      ${this._lightbox
+        ? html`<rb-lightbox
+            .t=${t}
+            .images=${this._lightbox.images}
+            .index=${this._lightbox.index}
+            @close=${() => (this._lightbox = null)}
+          ></rb-lightbox>`
+        : nothing}
+      ${this._coverDialog ? this.renderCoverDialog(r) : nothing}
+      ${this._crop?.url
+        ? html`<rb-cropper
+            .t=${t}
+            .src=${this._crop.url}
+            @crop=${(e: CustomEvent<Box>) => {
+              const path = this._crop!.path;
+              this._crop = null;
+              void this.setCover(path, e.detail);
+            }}
+            @cancel=${() => (this._crop = null)}
+          ></rb-cropper>`
+        : nothing}
     `;
+  }
+
+  /** Originalvorlage: die Fotos aus dem Foto-Import, antippen = Vollbild mit Zoom. */
+  private renderOriginal(r: Recipe) {
+    const { t } = this.ctx;
+    const photos = this.sourcePhotos(r);
+    if (!photos.length) return nothing;
+    const images = photos.map((p, i) => ({ url: p.url, label: t("import.page", { n: i + 1 }) }));
+    return html`<div class="card section">
+      <h2>${t("recipe.original")}</h2>
+      <div class="thumbs">
+        ${photos.map(
+          (p, i) =>
+            html`<button aria-label=${images[i].label} @click=${() => (this._lightbox = { images, index: i })}>
+              ${p.url ? html`<img src=${p.url} alt="" loading="lazy" />` : nothing}
+            </button>`,
+        )}
+      </div>
+    </div>`;
+  }
+
+  private renderCoverDialog(r: Recipe) {
+    const { t } = this.ctx;
+    const candidates = r.images.filter((i) => i.url);
+    const pick = this._coverPick;
+    return html`<div class="backdrop" @click=${(e: Event) => e.target === e.currentTarget && (this._coverDialog = false)}>
+      <div class="dialog" role="dialog" aria-label=${t("recipe.change_cover")}>
+        <h2>${t("recipe.change_cover")}</h2>
+        ${candidates.length
+          ? html`<p class="muted">${t("recipe.cover_pick")}</p>
+              <div class="cover-pick">
+                ${candidates.map(
+                  (img) =>
+                    html`<button aria-pressed=${pick?.id === img.id} @click=${() => (this._coverPick = img)}>
+                      <img src=${img.url!} alt="" />
+                    </button>`,
+                )}
+              </div>`
+          : nothing}
+        <div class="actions">
+          <label class="btn" for="recipe-cover"><rb-icon .path=${mdiImagePlus}></rb-icon>${t("draft.upload_cover")}</label>
+          <input id="recipe-cover" type="file" accept="image/*" ?disabled=${this._busy} @change=${this.uploadCover} />
+          ${r.image_url
+            ? html`<button class="danger" ?disabled=${this._busy} @click=${() => this.setCover(null)}>
+                <rb-icon .path=${mdiImageRemove}></rb-icon>${t("recipe.remove_cover")}
+              </button>`
+            : nothing}
+          <span class="grow"></span>
+          <button @click=${() => (this._coverDialog = false)}>${t("common.cancel")}</button>
+          <button
+            ?disabled=${!pick || this._busy}
+            @click=${() => {
+              this._crop = pick;
+              this._coverDialog = false;
+            }}
+          >
+            <rb-icon .path=${mdiCrop}></rb-icon>${t("draft.crop")}
+          </button>
+          <button class="primary" ?disabled=${!pick || this._busy} @click=${() => pick && this.setCover(pick.path)}>
+            ${t("recipe.use_as_cover")}
+          </button>
+        </div>
+      </div>
+    </div>`;
   }
 
   private renderVersions(r: Recipe) {

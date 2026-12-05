@@ -55,7 +55,9 @@ describe("Bildverkleinerung", () => {
     expect(targetSize(800, 600)).toEqual([800, 600]);
   });
   it("verkleinert die längere Kante auf das Maximum", () => {
-    expect(targetSize(4000, 3000)).toEqual([MAX_UPLOAD_DIMENSION, 1800]);
-    expect(targetSize(3000, 6000)).toEqual([1200, MAX_UPLOAD_DIMENSION]);
+    // Smoke-Test: Upload max. 2000 px (schneller, bevor Android die App beendet)
+    expect(MAX_UPLOAD_DIMENSION).toBe(2000);
+    expect(targetSize(4000, 3000)).toEqual([2000, 1500]);
+    expect(targetSize(3000, 6000)).toEqual([1000, 2000]);
   });
 });

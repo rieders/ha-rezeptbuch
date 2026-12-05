@@ -19,7 +19,13 @@ import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.rezeptbuch.const import DOMAIN
-from custom_components.rezeptbuch.db import Database, categories as cats, drafts, recipes
+from custom_components.rezeptbuch.db import Database, NotFoundError, categories as cats, drafts, recipes
+from custom_components.rezeptbuch.draft_actions import (
+    async_confirm_draft,
+    async_set_draft_cover,
+    async_set_draft_pages,
+    async_set_recipe_cover,
+)
 from custom_components.rezeptbuch.errors import (
     AiTaskEntityNotFound,
     AiTaskFailed,
@@ -32,8 +38,13 @@ from custom_components.rezeptbuch.importer.photo import (
     STRUCTURE,
     WARN_BAD_RESPONSE,
     WARN_NOTHING_RECOGNIZED,
+    async_add_photos,
+    async_create_photo_draft,
     async_import_photos,
+    async_recognize_draft,
     parse_ai_result,
+    parse_dish_photo,
+    resolve_ai_task_entity,
 )
 from custom_components.rezeptbuch.media_source import URI_PREFIX, async_get_media_source
 from custom_components.rezeptbuch.models import ValidationError
@@ -144,8 +155,9 @@ async def test_clean_recipe(hass: HomeAssistant, db: Database, storage: Storage,
     kuchen = await db.run(lambda c: next(x["id"] for x in cats.list_categories(c) if x["name"] == "Kuchen"))
     assert data["category_ids"] == [kuchen]
     assert result["warnings"] == []
-    assert len(draft["image_paths"]) == 1 and data["image_choices"] == draft["image_paths"]
-    assert data["image"] is None
+    assert len(draft["image_paths"]) == 1
+    assert data["image"] == draft["image_paths"][0]  # erstes Foto als Titelbild vorgeschlagen
+    assert data["status"] == "recognized" and data["dish_photo"] is None
 
     # Aufruf an ai_task
     call = fake_ai.calls[0]
@@ -272,13 +284,14 @@ async def test_configured_entity_missing(
     assert stored_files(storage) == []
 
 
-async def test_multiple_entities_need_choice_or_default(
+async def test_multiple_entities_without_choice_use_default_or_first(
     hass: HomeAssistant, db: Database, storage: Storage, fake_ai: FakeAiTask
 ) -> None:
     fake_ai.response = ai_fixture("clean")
     hass.states.async_set("ai_task.andere_ki", "unknown")
-    with pytest.raises(NoAiTaskEntity, match="mehrere"):
-        await async_import_photos(hass, db, storage, [photo()])
+    # keine Option, kein HA-Standard → erste vorhandene statt Fehler
+    await async_import_photos(hass, db, storage, [photo()])
+    assert fake_ai.calls[-1]["entity_id"] == "ai_task.andere_ki"
     # Option gewählt
     await async_import_photos(hass, db, storage, [photo()], ai_task_entity="ai_task.andere_ki")
     assert fake_ai.calls[-1]["entity_id"] == "ai_task.andere_ki"
@@ -403,3 +416,157 @@ def test_parse_ai_result_tolerates_decomposed_and_string_lists():
     assert [s.text for s in fields["version"].steps] == ["Rühren.", "Backen."]
     assert fields["version"].servings == 4
     assert warnings == []
+
+
+# --- Zwei Schritte: Entwurf sofort beim Hochladen, Erkennung danach (Smoke-Test: Kamera) ----
+
+
+async def test_upload_creates_pending_draft_before_ai(
+    hass: HomeAssistant, db: Database, storage: Storage, fake_ai: FakeAiTask
+) -> None:
+    draft_id = await async_create_photo_draft(hass, db, storage, [photo(color=(255, 0, 0))], user_id="anna")
+    draft = await db.run(drafts.get_draft, draft_id)
+    assert draft["data"]["status"] == "pending" and fake_ai.calls == []
+    assert draft["user_id"] == "anna" and len(stored_files(storage)) == 1
+    # weitere Seite (z. B. nach Neustart der App) anhängen
+    draft = await async_add_photos(hass, db, storage, draft_id, [photo(color=(0, 255, 0))])
+    first, second = draft["image_paths"]
+    assert draft["data"]["image"] == first
+    with pytest.raises(NoPhotos):
+        await async_add_photos(hass, db, storage, draft_id, [photo()] * 9)
+    # umsortieren und eine Seite entfernen → Datei wird gelöscht, Titelbild rückt nach
+    draft = await async_set_draft_pages(hass, db, storage, draft_id, [second])
+    assert draft["image_paths"] == [second] and draft["data"]["image"] == second
+    assert [p.relative_to(storage.images_dir).as_posix() for p in stored_files(storage)] == [second]
+    with pytest.raises(ValidationError):
+        await async_set_draft_pages(hass, db, storage, draft_id, [second, "../fremd.jpg"])
+
+    fake_ai.response = ai_fixture("clean")
+    result = await async_recognize_draft(hass, db, storage, draft_id, ai_task_entity=None)
+    data = result["draft"]["data"]
+    assert data["status"] == "recognized" and data["title"] == "Zwetschgenkuchen vom Blech"
+    assert data["image"] == second and len(fake_ai.calls[0]["attachments"]) == 1
+
+
+async def test_failed_recognition_keeps_draft_and_photos(
+    hass: HomeAssistant, db: Database, storage: Storage, fake_ai: FakeAiTask
+) -> None:
+    draft_id = await async_create_photo_draft(hass, db, storage, [photo()], category_ids=[], tags=["Oma"])
+
+    def _fail():
+        raise HomeAssistantError("Zeitüberschreitung")
+
+    fake_ai.response = _fail
+    with pytest.raises(AiTaskFailed):
+        await async_recognize_draft(hass, db, storage, draft_id)
+    draft = await db.run(drafts.get_draft, draft_id)
+    assert draft["data"]["status"] == "pending" and "Zeitüberschreitung" in draft["data"]["last_error"]
+    assert len(stored_files(storage)) == 1  # Foto bleibt, nur die KI-Kopie ist weg
+    # erneuter Versuch klappt, vorher gewählte Tags bleiben
+    fake_ai.response = ai_fixture("clean")
+    result = await async_recognize_draft(hass, db, storage, draft_id)
+    assert result["draft"]["data"]["last_error"] is None
+    assert "Oma" in result["draft"]["data"]["tags"]
+
+
+async def test_no_entity_chosen_uses_ha_default(
+    hass: HomeAssistant, db: Database, storage: Storage, fake_ai: FakeAiTask
+) -> None:
+    hass.states.async_set("ai_task.aaa_erste", "unknown")
+    fake_ai.response = ai_fixture("clean")
+    with patch("custom_components.rezeptbuch.importer.photo._preferred_entity", return_value=AI_ENTITY):
+        assert resolve_ai_task_entity(hass, None) == AI_ENTITY
+    assert resolve_ai_task_entity(hass, None) == "ai_task.aaa_erste"
+
+
+@pytest.mark.parametrize(
+    ("value", "pages", "expected"),
+    [
+        ("1, 50, 5, 95, 45", 1, {"page": 0, "box": [0.5, 0.05, 0.95, 0.45]}),
+        ("Foto 2: 10,5 / 20 / 60 / 80", 2, {"page": 1, "box": [0.105, 0.2, 0.6, 0.8]}),
+        ("2, 10, 10, 50, 50", 1, None),  # Foto gibt es nicht
+        ("1, 10, 10, 12, 50", 1, None),  # zu schmal
+        ("", 1, None),
+        (None, 1, None),
+        ("keins", 1, None),
+    ],
+)
+def test_parse_dish_photo(value, pages, expected) -> None:
+    assert parse_dish_photo(value, pages) == expected
+
+
+async def test_dish_photo_suggestion_and_crop(
+    hass: HomeAssistant, db: Database, storage: Storage, fake_ai: FakeAiTask
+) -> None:
+    fake_ai.response = {"data": {**ai_fixture("clean")["data"], "dish_photo": "2, 0, 0, 50, 50"}}
+    result = await async_import_photos(hass, db, storage, [photo(), photo(size=(2000, 1000))])
+    draft_id = result["draft_id"]
+    page2 = result["draft"]["image_paths"][1]
+    assert result["draft"]["data"]["dish_photo"] == {"page": 1, "box": [0.0, 0.0, 0.5, 0.5], "path": page2}
+
+    draft = await async_set_draft_cover(hass, db, storage, draft_id, page2, [0.0, 0.0, 0.5, 0.5])
+    crop = draft["data"]["image"]
+    assert crop not in draft["image_paths"]
+    with Image.open(storage.image_path(crop)) as img:
+        assert img.size == (1000, 500)
+    # erneut zuschneiden: alter Ausschnitt wird gelöscht, Seiten bleiben
+    draft = await async_set_draft_cover(hass, db, storage, draft_id, page2, [0.25, 0.25, 0.75, 0.75])
+    assert not storage.image_path(crop).exists()
+    with pytest.raises(InvalidImage):
+        await async_set_draft_cover(hass, db, storage, draft_id, page2, [0.1, 0.1, 0.11, 0.9])
+    with pytest.raises(ValidationError):
+        await async_set_draft_cover(hass, db, storage, draft_id, "../secrets.yaml")
+
+    confirmed = await async_confirm_draft(hass, db, storage, draft_id)
+    recipe = await db.run(recipes.get_recipe, confirmed["recipe_id"])
+    assert recipe["image"] == draft["data"]["image"]
+    assert sorted(i["kind"] for i in recipe["images"]) == ["cover", "source_photo", "source_photo"]
+
+
+async def test_confirm_uses_first_page_as_cover_copy_unless_no_cover(
+    hass: HomeAssistant, db: Database, storage: Storage, fake_ai: FakeAiTask
+) -> None:
+    fake_ai.response = ai_fixture("clean")
+    # Entwurf aus der Zeit vor dem Fix: kein Titelbild gewählt
+    result = await async_import_photos(hass, db, storage, [photo(size=(2400, 1800))])
+    await db.run(drafts.update_draft, result["draft_id"], {"image": None})
+    confirmed = await async_confirm_draft(hass, db, storage, result["draft_id"])
+    recipe = await db.run(recipes.get_recipe, confirmed["recipe_id"])
+    cover = recipe["image"]
+    source = next(i["path"] for i in recipe["images"] if i["kind"] == "source_photo")
+    assert cover and cover != source
+    with Image.open(storage.image_path(cover)) as img:
+        assert max(img.size) == 1600  # leichte Kopie für Liste und Kopfbild
+
+    # ausdrücklich „Kein Bild“
+    result = await async_import_photos(hass, db, storage, [photo()])
+    await async_set_draft_cover(hass, db, storage, result["draft_id"], None)
+    confirmed = await async_confirm_draft(hass, db, storage, result["draft_id"])
+    recipe = await db.run(recipes.get_recipe, confirmed["recipe_id"])
+    assert recipe["image"] is None and [i["kind"] for i in recipe["images"]] == ["source_photo"]
+
+
+async def test_recipe_cover_from_source_photo_and_removal(
+    hass: HomeAssistant, db: Database, storage: Storage, fake_ai: FakeAiTask
+) -> None:
+    fake_ai.response = ai_fixture("clean")
+    result = await async_import_photos(hass, db, storage, [photo()])
+    rid = (await async_confirm_draft(hass, db, storage, result["draft_id"]))["recipe_id"]
+    recipe = await db.run(recipes.get_recipe, rid)
+    old_cover = recipe["image"]
+    source = next(i["path"] for i in recipe["images"] if i["kind"] == "source_photo")
+
+    new = await async_set_recipe_cover(hass, db, storage, rid, source=source, box=[0, 0, 0.5, 0.5])
+    recipe = await db.run(recipes.get_recipe, rid)
+    assert recipe["image"] == new and not storage.image_path(old_cover).exists()
+    assert [i["kind"] for i in recipe["images"]].count("cover") == 1
+    with pytest.raises(NotFoundError):
+        await async_set_recipe_cover(hass, db, storage, rid, source="ab/fremd.jpg")
+
+    # Titelbild = Quellfoto (Datei gemeinsam, z. B. nach Migration): Entfernen löscht die Datei nicht
+    await db.run(lambda c: c.execute("UPDATE recipe_images SET path = ? WHERE kind = 'cover'", (source,)))
+    await db.run(lambda c: c.execute("UPDATE recipes SET image = ?", (source,)))
+    storage.delete_image(new)
+    assert await async_set_recipe_cover(hass, db, storage, rid) is None
+    recipe = await db.run(recipes.get_recipe, rid)
+    assert recipe["image"] is None and storage.image_path(source).is_file()

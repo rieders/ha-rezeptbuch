@@ -47,7 +47,7 @@ def _recipe(tx, title="Rührkuchen", **kwargs):
 
 
 def test_schema_migrated(conn):
-    assert get_schema_version(conn) == SCHEMA_VERSION == 2
+    assert get_schema_version(conn) == SCHEMA_VERSION == 3
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table')")}
     assert {"recipes", "recipe_versions", "offers", "watchlist", "watch_hits", "recipe_fts"} <= tables
     cols = {r[1] for r in conn.execute("PRAGMA table_info(shopping_items)")}
@@ -59,6 +59,41 @@ def test_migration_is_idempotent(tmp_path):
     connect(path).close()
     c = connect(path)
     assert c.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == SCHEMA_VERSION
+    c.close()
+
+
+def test_migration_3_gives_old_photo_imports_a_cover(tmp_path):
+    """Smoke-Test-Fehler: Foto-Import ohne Titelbild – Migration nimmt das erste Quellfoto."""
+    from custom_components.rezeptbuch.db.schema import MIGRATIONS
+
+    path = tmp_path / "alt.db"
+    c = sqlite3.connect(path)
+    c.execute("PRAGMA foreign_keys = ON")
+    c.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    for version, statements in enumerate(MIGRATIONS[:2], start=1):
+        for statement in statements:
+            c.execute(statement)
+        c.execute("INSERT INTO schema_version VALUES (?)", (version,))
+    now = "2026-11-01T10:00:00+00:00"
+    for rid, title in ((1, "Foto"), (2, "Ohne Bilder"), (3, "Mit Cover")):
+        c.execute(
+            "INSERT INTO recipes (id, title, source_type, image, created, updated) VALUES (?, ?, 'photo', ?, ?, ?)",
+            (rid, title, "c/cover.jpg" if rid == 3 else None, now, now),
+        )
+    rows = [(1, "b/seite2.jpg", 1), (1, "a/seite1.jpg", 0), (3, "d/seite.jpg", 0)]
+    for rid, rel, pos in rows:
+        c.execute(
+            "INSERT INTO recipe_images (recipe_id, path, kind, position, created) VALUES (?, ?, 'source_photo', ?, ?)",
+            (rid, rel, pos, now),
+        )
+    c.commit()
+    c.close()
+
+    c = connect(path)
+    images = {r[0]: r[1] for r in c.execute("SELECT id, image FROM recipes")}
+    assert images == {1: "a/seite1.jpg", 2: None, 3: "c/cover.jpg"}
+    covers = c.execute("SELECT recipe_id, path FROM recipe_images WHERE kind = 'cover'").fetchall()
+    assert [tuple(r) for r in covers] == [(1, "a/seite1.jpg")]
     c.close()
 
 

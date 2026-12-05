@@ -1,17 +1,20 @@
 """Rezept-Import per Foto über ai_task.generate_data.
 
-Ablauf (async_import_photos):
-1. ai_task-Entität bestimmen (Option → HA-Standard → einzige vorhandene)
-2. Fotos prüfen und lokal speichern (Originale, gedreht/max. 2400 px)
-3. Verkleinerte Kopien (max. 1600 px, JPEG) für die KI erzeugen
-4. ai_task.generate_data mit Anhängen (media-source://rezeptbuch/…) und einer
-   Struktur, die nur ROHTEXT verlangt (Zutatenzeilen, Schritte, Zeiten als Text)
-5. Zutatenzeilen → eigener ingredient_parser, Schritte → Timer-Erkennung
-   (dieselbe Verarbeitung wie beim URL-Import)
-6. Entwurf (source_type "photo", ohne source_url) mit Warnungen speichern
+Zwei Schritte (das Panel ruft sie einzeln auf, Aktionen beide nacheinander):
 
-Die KI-Kopien werden danach immer gelöscht. Bei einem Fehler im KI-Aufruf
-werden auch die gespeicherten Originale wieder entfernt.
+async_create_photo_draft – Fotos prüfen, lokal speichern (gedreht/max. 2400 px) und
+   sofort einen Entwurf (status "pending") anlegen. So geht nichts verloren, wenn
+   Android die Companion-App beendet, während die Kamera-App offen ist.
+async_recognize_draft – ai_task-Entität bestimmen (Option → HA-Standard → erste
+   vorhandene), verkleinerte Kopien (max. 1600 px) erzeugen, ai_task.generate_data
+   mit Anhängen (media-source://rezeptbuch/…) und einer Struktur, die nur ROHTEXT
+   verlangt; Zutatenzeilen → eigener ingredient_parser, Schritte → Timer-Erkennung.
+   Erkennt die KI ein Foto des fertigen Gerichts, wird der Ausschnitt als
+   Titelbild-Vorschlag gespeichert (dish_photo).
+
+Die KI-Kopien werden immer gelöscht. Schlägt die Erkennung fehl, bleibt der
+Entwurf mit den Fotos erhalten (erneut versuchen oder manuell erfassen);
+nur async_import_photos (Aktion import_image) räumt dann wieder auf.
 """
 
 from __future__ import annotations
@@ -27,13 +30,13 @@ from PIL import Image, ImageOps
 
 from ..const import SOURCE_PHOTO
 from ..db import Database
-from ..db.drafts import create_draft, get_draft
+from ..db.drafts import add_draft_pages, create_draft, delete_draft, get_draft, update_draft
 from ..db.recipes import find_similar_titles
 from ..errors import AiTaskEntityNotFound, AiTaskFailed, NoAiTaskEntity, NoPhotos
 from ..images import async_delete_images, async_store_image
 from ..ingredient_parser import UNREADABLE, parse_ingredient_lines
 from ..media_source import media_source_uri
-from ..models import Step, VersionData
+from ..models import Step, ValidationError, VersionData
 from ..storage import Storage
 from ..timers import detect_timer_seconds, parse_minutes_text
 from .jsonld import parse_yield
@@ -47,6 +50,8 @@ AI_MAX_DIMENSION = 1600
 AI_JPEG_QUALITY = 82
 MAX_PHOTOS = 10
 TASK_NAME = "Rezeptbuch: Rezept von Foto erfassen"
+STATUS_PENDING = "pending"
+STATUS_RECOGNIZED = "recognized"
 
 WARN_NOTHING_RECOGNIZED = "Die KI hat auf den Fotos kein Rezept erkannt – bitte manuell erfassen oder verwerfen."
 WARN_NO_TITLE = "Kein Titel erkannt."
@@ -69,6 +74,9 @@ Mengen und Einheiten NICHT zerlegen.
 - Unleserliche Stellen durch [unleserlich] ersetzen – nicht raten.
 - Fehlt eine Angabe, das Feld leer lassen.
 - category: Art des Gerichts in 1–3 Wörtern (z. B. "Kuchen", "Suppe", "Cocktail"), nur wenn erkennbar.
+- dish_photo: Nur wenn auf einem Foto ein BILD des fertigen Gerichts zu sehen ist (kein Text): \
+Nummer des Fotos und Bereich in Prozent der Bildbreite/-höhe als "Foto, links, oben, rechts, unten", \
+z. B. "1, 50, 5, 95, 45". Sonst leer lassen.
 """
 
 STRUCTURE: dict[str, Any] = {
@@ -89,6 +97,10 @@ STRUCTURE: dict[str, Any] = {
         "selector": {"text": {"multiple": True}},
     },
     "category": {"description": "Art des Gerichts in 1–3 Wörtern", "selector": {"text": None}},
+    "dish_photo": {
+        "description": "Foto des fertigen Gerichts: 'Foto, links, oben, rechts, unten' in Prozent, sonst leer",
+        "selector": {"text": None},
+    },
 }
 
 
@@ -121,15 +133,11 @@ def resolve_ai_task_entity(hass: HomeAssistant, configured: str | None) -> str:
     if preferred and hass.states.get(preferred) is not None:
         return preferred
     entities = sorted(hass.states.async_entity_ids(AI_TASK_DOMAIN))
-    if len(entities) == 1:
-        return entities[0]
     if not entities:
         raise NoAiTaskEntity("Für den Foto-Import wird eine KI-Aufgabe (ai_task) benötigt – es ist keine eingerichtet.")
-    raise NoAiTaskEntity(
-        "Es gibt mehrere KI-Entitäten, aber keine Standard-Entität. "
-        "Bitte in den Rezeptbuch-Optionen oder unter Einstellungen → KI eine auswählen.",
-        count=len(entities),
-    )
+    if len(entities) > 1:
+        _LOGGER.debug("Rezeptbuch: keine KI-Entität gewählt, nehme %s", entities[0])
+    return entities[0]
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +201,23 @@ def _count_unreadable(*texts: str) -> int:
     return sum(t.lower().count(UNREADABLE) for t in texts)
 
 
-def parse_ai_result(data: Any) -> tuple[dict[str, Any], list[str]]:
+def parse_dish_photo(value: Any, page_count: int) -> dict[str, Any] | None:
+    """'Foto, links, oben, rechts, unten' (Prozent) → {"page": 0-basiert, "box": [l, t, r, b] als Anteile}."""
+    if isinstance(value, dict):
+        value = ", ".join(str(v) for v in value.values())
+    numbers = [float(n.replace(",", ".")) for n in re.findall(r"\d+(?:[.,]\d+)?", str(value or ""))]
+    if len(numbers) != 5:
+        return None
+    page = int(numbers[0]) - 1
+    if not 0 <= page < max(page_count, 1):
+        return None
+    left, top, right, bottom = (min(100.0, max(0.0, n)) / 100 for n in numbers[1:])
+    if right - left < 0.1 or bottom - top < 0.1:
+        return None
+    return {"page": page, "box": [round(left, 4), round(top, 4), round(right, 4), round(bottom, 4)]}
+
+
+def parse_ai_result(data: Any, page_count: int = 1) -> tuple[dict[str, Any], list[str]]:
     """KI-Rohdaten → (Entwurfsfelder, Warnungen). Wirft nie."""
     warnings: list[str] = []
     if isinstance(data, str):
@@ -249,13 +273,171 @@ def parse_ai_result(data: Any) -> tuple[dict[str, Any], list[str]]:
         "version": version,
         "category": category,
         "unreadable": unreadable,
+        "dish_photo": parse_dish_photo(data.get("dish_photo"), page_count),
     }
     return fields, warnings
 
 
 # ---------------------------------------------------------------------------
-# Import
+# Entwurf anlegen (Hochladen) und erkennen (KI)
 # ---------------------------------------------------------------------------
+
+
+async def _async_store_photos(hass: HomeAssistant, storage: Storage, photos: list[bytes]) -> list[str]:
+    stored: list[str] = []
+    try:
+        for data in photos:
+            stored.append(await async_store_image(hass, storage, data))
+    except Exception:
+        await async_delete_images(hass, storage, stored)
+        raise
+    return stored
+
+
+def _check_count(count: int, existing: int = 0) -> None:
+    if not count:
+        raise NoPhotos("Bitte mindestens ein Foto auswählen.")
+    if count + existing > MAX_PHOTOS:
+        raise NoPhotos(f"Höchstens {MAX_PHOTOS} Fotos pro Rezept.", limit=MAX_PHOTOS)
+
+
+async def async_create_photo_draft(
+    hass: HomeAssistant,
+    db: Database,
+    storage: Storage,
+    photos: list[bytes],
+    *,
+    user_id: str | None = None,
+    category_ids: list[int] | None = None,
+    tags: list[str] | None = None,
+) -> int:
+    """Fotos speichern und sofort einen (noch nicht erkannten) Foto-Entwurf anlegen."""
+    _check_count(len(photos))
+    pages = await _async_store_photos(hass, storage, photos)
+    draft = {
+        "status": STATUS_PENDING,
+        "title": "",
+        "description": None,
+        "source_url": None,
+        "image": pages[0],  # erstes Foto als Titelbild, im Entwurf änderbar
+        "version": VersionData().to_dict(),
+        "category_ids": list(category_ids or []),
+        "tags": list(tags or []),
+        "warnings": [],
+        "similar_recipes": [],
+        "source": {"parser": "ai_task"},
+    }
+    try:
+        return await db.run(create_draft, SOURCE_PHOTO, draft, image_paths=pages, user_id=user_id)
+    except Exception:
+        await async_delete_images(hass, storage, pages)
+        raise
+
+
+async def async_add_photos(
+    hass: HomeAssistant, db: Database, storage: Storage, draft_id: int, photos: list[bytes]
+) -> dict[str, Any]:
+    """Weitere Seiten an einen Foto-Entwurf anhängen."""
+    draft = await db.run(get_draft, draft_id)
+    if draft["source_type"] != SOURCE_PHOTO:
+        raise ValidationError("Fotos lassen sich nur an Foto-Entwürfe anhängen")
+    _check_count(len(photos), len(draft["image_paths"]))
+    pages = await _async_store_photos(hass, storage, photos)
+    try:
+        return await db.run(add_draft_pages, draft_id, pages)
+    except Exception:
+        await async_delete_images(hass, storage, pages)
+        raise
+
+
+async def async_recognize_draft(
+    hass: HomeAssistant,
+    db: Database,
+    storage: Storage,
+    draft_id: int,
+    *,
+    ai_task_entity: str | None = None,
+) -> dict[str, Any]:
+    """Fotos eines Entwurfs per ai_task auswerten und die Felder des Entwurfs füllen.
+
+    Rückgabe: {"status": "draft", "draft_id", "draft", "warnings"}
+    Fehler: NoPhotos, NoAiTaskEntity, AiTaskEntityNotFound, AiTaskFailed (Entwurf bleibt erhalten).
+    """
+    draft = await db.run(get_draft, draft_id)
+    pages = draft["image_paths"]
+    if not pages:
+        raise NoPhotos("Bitte mindestens ein Foto auswählen.")
+    entity_id = resolve_ai_task_entity(hass, ai_task_entity)
+
+    ai_copies: list[str] = []
+    try:
+        ai_copies = await _async_make_ai_copies(hass, storage, pages)
+        response = await hass.services.async_call(
+            AI_TASK_DOMAIN,
+            "generate_data",
+            {
+                "task_name": TASK_NAME,
+                "entity_id": entity_id,
+                "instructions": INSTRUCTIONS.format(count=len(pages)),
+                "structure": STRUCTURE,
+                "attachments": [
+                    {"media_content_id": media_source_uri(rel), "media_content_type": "image/jpeg"} for rel in ai_copies
+                ],
+            },
+            blocking=True,
+            return_response=True,
+        )
+    except Exception as err:
+        _LOGGER.warning("Rezeptbuch: KI-Auswertung der Fotos fehlgeschlagen: %s", err)
+        await db.run(update_draft, draft_id, {"last_error": str(err)})
+        raise AiTaskFailed(f"Die KI-Auswertung ist fehlgeschlagen: {err}", reason=str(err)) from err
+    finally:
+        await async_delete_images(hass, storage, ai_copies)
+
+    result_data = response.get("data") if isinstance(response, dict) else None
+    fields, warnings = parse_ai_result(result_data, len(pages))
+
+    def _save(conn) -> None:
+        current = get_draft(conn, draft_id)
+        data = current["data"]
+        mapping = map_keywords(conn, split_keywords([fields["category"]]) if fields["category"] else [], [])
+        final_ids = list(dict.fromkeys([*mapping.category_ids, *(data.get("category_ids") or [])]))
+        final_tags = list(dict.fromkeys([*mapping.tags, *(data.get("tags") or [])]))
+        similar = find_similar_titles(conn, fields["title"]) if fields["title"] else []
+        draft_warnings = list(warnings)
+        for item in similar:
+            draft_warnings.append(f"Ähnliches Rezept bereits vorhanden: „{item['title']}“ (ID {item['id']}).")
+        dish = fields["dish_photo"]
+        if dish is not None:
+            dish = {**dish, "path": current["image_paths"][dish["page"]]}
+        update_draft(
+            conn,
+            draft_id,
+            {
+                "status": STATUS_RECOGNIZED,
+                "last_error": None,
+                "title": fields["title"],
+                "version": fields["version"].to_dict(),
+                "category_ids": final_ids,
+                "tags": final_tags,
+                "warnings": draft_warnings,
+                "similar_recipes": similar,
+                "dish_photo": dish,
+                "source": {
+                    "categories": mapping.primary_keywords,
+                    "keywords": [],
+                    "matched": mapping.matched,
+                    "suggested_category_ids": final_ids,
+                    "parser": "ai_task",
+                    "ai_task_entity": entity_id,
+                    "unreadable": fields["unreadable"],
+                },
+            },
+        )
+
+    await db.run(_save)
+    draft = await db.run(get_draft, draft_id)
+    return {"status": "draft", "draft_id": draft_id, "draft": draft, "warnings": draft["data"]["warnings"]}
 
 
 async def async_import_photos(
@@ -269,88 +451,19 @@ async def async_import_photos(
     category_ids: list[int] | None = None,
     tags: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Fotos (Seitenreihenfolge = Listenreihenfolge) → Entwurf.
+    """Beide Schritte am Stück (Aktion import_image). Schlägt die Erkennung fehl, wird aufgeräumt.
 
     Rückgabe: {"status": "draft", "draft_id", "draft", "warnings"}
     Fehler: NoPhotos, NoAiTaskEntity, AiTaskEntityNotFound, InvalidImage, AiTaskFailed.
     """
-    if not photos:
-        raise NoPhotos("Bitte mindestens ein Foto auswählen.")
-    if len(photos) > MAX_PHOTOS:
-        raise NoPhotos(f"Höchstens {MAX_PHOTOS} Fotos pro Rezept.", limit=MAX_PHOTOS)
-    entity_id = resolve_ai_task_entity(hass, ai_task_entity)  # vor dem Speichern prüfen
-
-    originals: list[str] = []
+    _check_count(len(photos))
+    resolve_ai_task_entity(hass, ai_task_entity)  # vor dem Speichern prüfen
+    draft_id = await async_create_photo_draft(
+        hass, db, storage, photos, user_id=user_id, category_ids=category_ids, tags=tags
+    )
     try:
-        for data in photos:
-            originals.append(await async_store_image(hass, storage, data))
+        return await async_recognize_draft(hass, db, storage, draft_id, ai_task_entity=ai_task_entity)
     except Exception:
-        await async_delete_images(hass, storage, originals)
+        paths = await db.run(delete_draft, draft_id)
+        await async_delete_images(hass, storage, paths)
         raise
-
-    ai_copies: list[str] = []
-    try:
-        ai_copies = await _async_make_ai_copies(hass, storage, originals)
-        response = await hass.services.async_call(
-            AI_TASK_DOMAIN,
-            "generate_data",
-            {
-                "task_name": TASK_NAME,
-                "entity_id": entity_id,
-                "instructions": INSTRUCTIONS.format(count=len(originals)),
-                "structure": STRUCTURE,
-                "attachments": [
-                    {"media_content_id": media_source_uri(rel), "media_content_type": "image/jpeg"} for rel in ai_copies
-                ],
-            },
-            blocking=True,
-            return_response=True,
-        )
-    except Exception as err:
-        _LOGGER.warning("Rezeptbuch: KI-Auswertung der Fotos fehlgeschlagen: %s", err)
-        await async_delete_images(hass, storage, originals)
-        raise AiTaskFailed(f"Die KI-Auswertung ist fehlgeschlagen: {err}", reason=str(err)) from err
-    finally:
-        await async_delete_images(hass, storage, ai_copies)
-
-    result_data = response.get("data") if isinstance(response, dict) else None
-    fields, warnings = parse_ai_result(result_data)
-
-    def _save(conn) -> int:
-        mapping = map_keywords(conn, split_keywords([fields["category"]]) if fields["category"] else [], [])
-        final_ids = list(dict.fromkeys([*mapping.category_ids, *(category_ids or [])]))
-        final_tags = list(dict.fromkeys([*mapping.tags, *(tags or [])]))
-        similar = find_similar_titles(conn, fields["title"]) if fields["title"] else []
-        draft_warnings = list(warnings)
-        for item in similar:
-            draft_warnings.append(f"Ähnliches Rezept bereits vorhanden: „{item['title']}“ (ID {item['id']}).")
-        draft = {
-            "title": fields["title"],
-            "description": None,
-            "source_url": None,
-            "image": None,  # Rezeptbild kann aus image_choices gewählt werden
-            "image_choices": originals,
-            "version": fields["version"].to_dict(),
-            "category_ids": final_ids,
-            "tags": final_tags,
-            "warnings": draft_warnings,
-            "similar_recipes": similar,
-            "source": {
-                "categories": mapping.primary_keywords,
-                "keywords": [],
-                "matched": mapping.matched,
-                "suggested_category_ids": final_ids,
-                "parser": "ai_task",
-                "ai_task_entity": entity_id,
-                "unreadable": fields["unreadable"],
-            },
-        }
-        return create_draft(conn, SOURCE_PHOTO, draft, image_paths=originals, user_id=user_id)
-
-    try:
-        draft_id = await db.run(_save)
-    except Exception:
-        await async_delete_images(hass, storage, originals)
-        raise
-    draft = await db.run(get_draft, draft_id)
-    return {"status": "draft", "draft_id": draft_id, "draft": draft, "warnings": draft["data"]["warnings"]}

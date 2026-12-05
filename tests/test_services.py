@@ -196,7 +196,12 @@ async def test_import_image_from_allowed_file(hass: HomeAssistant, rb_entry: Moc
     assert response["status"] == "created" and response["title"] == "Zwetschgenkuchen vom Blech"
     recipe = await rb_entry.runtime_data.db.run(recipes.get_recipe, response["recipe_id"])
     assert recipe["source_type"] == "photo"
-    assert [i["kind"] for i in recipe["images"]] == ["source_photo"]
+    # Bug aus dem Smoke-Test: Foto-Import ohne Titelbild → erstes Quellfoto wird (als Kopie) Titelbild
+    kinds = {i["kind"]: i["path"] for i in recipe["images"]}
+    assert set(kinds) == {"cover", "source_photo"}
+    assert recipe["image"] == kinds["cover"] != kinds["source_photo"]
+    storage = rb_entry.runtime_data.storage
+    assert storage.image_path(kinds["cover"]).is_file() and storage.image_path(kinds["source_photo"]).is_file()
 
     # Datei außerhalb der erlaubten Ordner
     secret = tmp_path / "secrets.yaml"

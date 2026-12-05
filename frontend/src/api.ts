@@ -1,6 +1,7 @@
 // Zugriff auf die Rezeptbuch-WebSocket-Befehle und den Foto-Upload.
 import type {
   ApiError,
+  Box,
   CategoryTree,
   Draft,
   HomeAssistant,
@@ -40,7 +41,8 @@ export class Api {
     return this.getHass();
   }
 
-  private ws<T>(type: string, data: Record<string, unknown> = {}): Promise<T> {
+  /** async: auch ein fehlendes hass-Objekt wird zu einer abgelehnten Promise statt einer Ausnahme. */
+  private async ws<T>(type: string, data: Record<string, unknown> = {}): Promise<T> {
     return this.hass.callWS<T>({ type: `rezeptbuch/${type}`, ...data });
   }
 
@@ -108,11 +110,45 @@ export class Api {
     return this.ws<{ items: string[] }>("shopping/add", { recipe_id: recipeId, ...(servings ? { servings } : {}) });
   }
 
-  /** Fotos (bereits verkleinert) hochladen → Entwurf. Reihenfolge = Seitenreihenfolge. */
-  async uploadPhotos(photos: Blob[]): Promise<ImportResult> {
+  createDraft() {
+    return this.ws<Draft>("draft/create");
+  }
+  recognize(draftId: number) {
+    return this.ws<Draft>("draft/recognize", { draft_id: draftId });
+  }
+  setPages(draftId: number, paths: string[]) {
+    return this.ws<Draft>("draft/pages", { draft_id: draftId, paths });
+  }
+  setDraftCover(draftId: number, path: string | null, crop?: Box | null) {
+    return this.ws<Draft>("draft/set_cover", { draft_id: draftId, path, ...(crop ? { crop } : {}) });
+  }
+  setRecipeCover(recipeId: number, path: string | null, crop?: Box | null) {
+    return this.ws<{ image_url: string | null }>("recipe/set_cover", {
+      recipe_id: recipeId,
+      path,
+      ...(crop ? { crop } : {}),
+    });
+  }
+
+  /** Fotos (bereits verkleinert) sofort speichern: neuer Foto-Entwurf bzw. weitere Seiten. */
+  async uploadDraftPhotos(photos: Blob[], draftId?: number | null): Promise<Draft> {
     const form = new FormData();
+    if (draftId) form.append("draft_id", String(draftId));
     photos.forEach((blob, i) => form.append("photo", blob, `seite-${i + 1}.jpg`));
-    const path = "/api/rezeptbuch/import/photo";
+    const body = await this.post<{ draft: Draft }>("/api/rezeptbuch/draft/photo", form);
+    return body.draft;
+  }
+
+  /** Eigenes Titelbild (Entwurf/Rezept) oder Foto vom Ergebnis hochladen. */
+  uploadImage(target: "draft_cover" | "recipe_cover" | "cook_photo", id: number, photo: Blob) {
+    const form = new FormData();
+    form.append("target", target);
+    form.append("id", String(id));
+    form.append("photo", photo, "bild.jpg");
+    return this.post<{ path: string; url: string | null; draft?: Draft }>("/api/rezeptbuch/upload", form);
+  }
+
+  private async post<T>(path: string, form: FormData): Promise<T> {
     let response: Response;
     if (this.hass.fetchWithAuth) {
       response = await this.hass.fetchWithAuth(path, { method: "POST", body: form });
@@ -124,6 +160,6 @@ export class Api {
     if (!response.ok) {
       throw { code: body.code ?? `http_${response.status}`, message: body.message ?? response.statusText };
     }
-    return body as unknown as ImportResult;
+    return body as unknown as T;
   }
 }

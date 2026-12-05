@@ -8,7 +8,11 @@ data-JSON eines Entwurfs:
                  "suggested_category_ids": [...], "parser", "site_name", "author",
                  "image_url"}
     }
-image_paths: Originalfotos (Foto-Import) → werden source_photo am Rezept.
+image_paths: Originalfotos (Foto-Import, Seitenreihenfolge) → werden source_photo am Rezept.
+
+Foto-Entwürfe entstehen schon beim Hochladen (status "pending"), damit nichts
+verloren geht, wenn die Companion-App während der Kamera-Aufnahme beendet wird;
+die KI-Erkennung ist ein eigener Schritt (status "recognized").
 """
 
 from __future__ import annotations
@@ -98,6 +102,44 @@ def update_draft(
     return get_draft(conn, draft_id)
 
 
+MAX_DRAFT_PAGES = 10
+
+
+def add_draft_pages(conn: sqlite3.Connection, draft_id: int, paths: list[str]) -> dict[str, Any]:
+    """Weitere Seiten (Fotos) an einen Foto-Entwurf anhängen."""
+    draft = get_draft(conn, draft_id)
+    pages = [*draft["image_paths"], *paths]
+    if len(pages) > MAX_DRAFT_PAGES:
+        raise ValidationError(f"Höchstens {MAX_DRAFT_PAGES} Fotos pro Rezept")
+    changes: dict[str, Any] = {}
+    if not draft["data"].get("image") and not draft["data"].get("no_cover") and pages:
+        changes["image"] = pages[0]
+    return update_draft(conn, draft_id, changes, image_paths=pages)
+
+
+def set_draft_pages(conn: sqlite3.Connection, draft_id: int, paths: list[str]) -> tuple[dict[str, Any], list[str]]:
+    """Seiten umsortieren/entfernen. Gibt (Entwurf, entfernte Pfade) zurück."""
+    draft = get_draft(conn, draft_id)
+    current = draft["image_paths"]
+    if len(set(paths)) != len(paths) or not set(paths) <= set(current):
+        raise ValidationError("Die Seiten müssen zu diesem Entwurf gehören")
+    removed = [p for p in current if p not in paths]
+    changes: dict[str, Any] = {}
+    image = draft["data"].get("image")
+    if image in removed:
+        changes["image"] = None if draft["data"].get("no_cover") or not paths else paths[0]
+    dish = draft["data"].get("dish_photo")
+    if dish and dish.get("path") in removed:
+        changes["dish_photo"] = None
+    return update_draft(conn, draft_id, changes, image_paths=list(paths)), removed
+
+
+def draft_image_paths(draft: dict[str, Any]) -> set[str]:
+    """Alle Bilder, die zu einem Entwurf gehören (Seiten + Titelbild)."""
+    image = draft["data"].get("image")
+    return set(draft["image_paths"]) | ({image} if image else set())
+
+
 def delete_draft(conn: sqlite3.Connection, draft_id: int) -> list[str]:
     """Entwurf verwerfen; gibt die nicht mehr benötigten Bildpfade zurück."""
     draft = get_draft(conn, draft_id)
@@ -128,7 +170,9 @@ def confirm_draft(
         dups = find_duplicates(conn, data["source_url"])
         if dups:
             raise DuplicateRecipe(dups[0]["id"], dups[0]["title"])
-    allowed_images = set(draft["image_paths"]) | ({draft["data"]["image"]} if draft["data"].get("image") else set())
+    allowed_images = draft_image_paths(draft)
+    if not data.get("image") and not data.get("no_cover") and draft["image_paths"]:
+        data["image"] = draft["image_paths"][0]  # erstes Quellfoto als Titelbild
     if data.get("image") and data["image"] not in allowed_images:
         raise ValidationError("Das Rezeptbild muss eines der Bilder dieses Entwurfs sein")
     category_ids = [int(c) for c in data.get("category_ids") or []]

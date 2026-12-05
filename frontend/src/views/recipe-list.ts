@@ -1,12 +1,14 @@
 import { mdiClockOutline, mdiMagnify, mdiSilverwareForkKnife } from "@mdi/js";
 import { LitElement, css, html, nothing } from "lit";
+import { categoryColor, placeholderRoot, rootMap } from "../categories";
+import "../components/rb-cat-icon";
 import "../components/rb-icon";
 import "../components/rb-stars";
 import { type PanelContext, flattenCategories } from "../context";
 import { formatMinutes } from "../format";
 import { errorText } from "../i18n";
 import { shared } from "../styles";
-import type { CategoryTree, RecipeSummary } from "../types";
+import type { Category, CategoryTree, Draft, RecipeSummary } from "../types";
 
 const PAGE = 60;
 // Filter bleiben beim Wechsel zwischen Ansichten erhalten
@@ -21,6 +23,7 @@ export class RbRecipeList extends LitElement {
     _tags: { state: true },
     _loading: { state: true },
     _error: { state: true },
+    _drafts: { state: true },
   };
   declare ctx: PanelContext;
   declare _items: RecipeSummary[];
@@ -29,7 +32,9 @@ export class RbRecipeList extends LitElement {
   declare _tags: { name: string; count: number }[];
   declare _loading: boolean;
   declare _error: string;
+  declare _drafts: Draft[];
   private _timer: ReturnType<typeof setTimeout> | undefined;
+  private _roots = new Map<number, Category>();
 
   constructor() {
     super();
@@ -39,18 +44,24 @@ export class RbRecipeList extends LitElement {
     this._tags = [];
     this._loading = false;
     this._error = "";
+    this._drafts = [];
   }
 
   override connectedCallback(): void {
     super.connectedCallback();
     void this.loadMeta();
     void this.load(true);
+    void this.ctx.api
+      .drafts()
+      .then((r) => (this._drafts = r.drafts))
+      .catch(() => (this._drafts = []));
   }
 
   private async loadMeta() {
     try {
       const [tree, tags] = await Promise.all([this.ctx.api.categories(), this.ctx.api.tags()]);
       this._tree = tree;
+      this._roots = rootMap(tree.categories);
       this._tags = tags.tags;
     } catch (err) {
       this._error = errorText(this.ctx.t, this.ctx.fail(err));
@@ -141,6 +152,16 @@ export class RbRecipeList extends LitElement {
         color: var(--secondary-text-color);
         --rb-icon-size: 48px;
       }
+      .thumb.ph {
+        background: color-mix(in srgb, var(--ph-color) 22%, var(--card-background-color, #fff));
+        color: var(--ph-color);
+        flex-direction: column;
+        gap: 6px;
+      }
+      .thumb.ph span {
+        font-size: 0.8rem;
+        opacity: 0.85;
+      }
       .thumb img {
         width: 100%;
         height: 100%;
@@ -160,6 +181,12 @@ export class RbRecipeList extends LitElement {
         font-size: 0.85rem;
         --rb-icon-size: 16px;
         --rb-star-size: 16px;
+      }
+      .drafts {
+        margin-bottom: 16px;
+      }
+      .drafts .row button {
+        max-width: 100%;
       }
       .more {
         display: flex;
@@ -217,7 +244,7 @@ export class RbRecipeList extends LitElement {
           )}
         </select>
       </div>
-      ${this._error ? html`<p class="error">${this._error}</p>` : nothing}
+      ${this._error ? html`<p class="error">${this._error}</p>` : nothing} ${this.renderDrafts()}
       <p class="muted">${t("list.count", { n: this._total })}</p>
       ${!this._loading && !this._items.length ? html`<p class="muted">${t("list.empty")}</p>` : nothing}
       <div class="grid">${this._items.map((r) => this.renderTile(r))}</div>
@@ -228,6 +255,35 @@ export class RbRecipeList extends LitElement {
         : nothing}
       ${this._loading ? html`<p class="muted">${t("common.loading")}</p>` : nothing}
     `;
+  }
+
+  /** Offene Entwürfe: z. B. hochgeladene, noch nicht ausgewertete Fotos. */
+  private renderDrafts() {
+    const { t } = this.ctx;
+    if (!this._drafts.length) return nothing;
+    return html`<div class="card drafts">
+      <h2>${t("drafts.open_title", { n: this._drafts.length })}</h2>
+      <div class="row">
+        ${this._drafts.slice(0, 4).map(
+          (d) =>
+            html`<button @click=${() => this.ctx.go({ view: "draft", draftId: d.id })}>
+              ${d.title || t("drafts.untitled")}${d.status === "pending" ? ` · ${t("drafts.pending_short")}` : ""}
+            </button>`,
+        )}
+        <button class="primary" @click=${() => this.ctx.go({ view: "drafts" })}>${t("drafts.show_all")}</button>
+      </div>
+    </div>`;
+  }
+
+  /** Kein Bild: Platzhalter mit Icon und Farbe der Hauptkategorie. */
+  private renderPlaceholder(r: RecipeSummary) {
+    const root = placeholderRoot(r.category_ids, this._roots);
+    return html`<div class="thumb ph" style=${`--ph-color:${categoryColor(root)}`}>
+      ${root?.icon
+        ? html`<rb-cat-icon .icon=${root.icon}></rb-cat-icon>`
+        : html`<rb-icon .path=${mdiSilverwareForkKnife}></rb-icon>`}
+      ${root ? html`<span>${root.name}</span>` : nothing}
+    </div>`;
   }
 
   private renderTile(r: RecipeSummary) {
@@ -242,11 +298,9 @@ export class RbRecipeList extends LitElement {
         this.ctx.go({ view: "recipe", recipeId: r.recipe_id });
       }}
     >
-      <div class="thumb">
-        ${r.image_url
-          ? html`<img src=${r.image_url} alt="" loading="lazy" />`
-          : html`<rb-icon .path=${mdiSilverwareForkKnife}></rb-icon>`}
-      </div>
+      ${r.image_url
+        ? html`<div class="thumb"><img src=${r.image_url} alt="" loading="lazy" /></div>`
+        : this.renderPlaceholder(r)}
       <div class="body">
         <span class="title">${r.title}</span>
         <span class="meta row muted">

@@ -21,12 +21,13 @@ import voluptuous as vol
 
 from .api_format import Signer, apply_lines, async_user_names, ingredient_lines, version_view
 from .cleanup import async_discard_draft
-from .const import DOMAIN, SIGNAL_SHOPPING_UPDATED
+from .const import DOMAIN, SIGNAL_SHOPPING_UPDATED, SOURCE_MANUAL
 from .coordinator import recipe_summary
 from .db import ConflictError, DatabaseError, NotFoundError, categories as cats, drafts, ratings, recipes, versions
+from .draft_actions import async_confirm_draft, async_set_draft_cover, async_set_draft_pages, async_set_recipe_cover
 from .errors import RezeptbuchError
 from .images import async_delete_images
-from .importer.photo import resolve_ai_task_entity
+from .importer.photo import async_recognize_draft, resolve_ai_task_entity
 from .importer.url import async_import_url
 from .models import ValidationError, VersionData
 from .net import VERSION
@@ -35,6 +36,8 @@ from .scaling import scale_version
 from .shopping_list import add_recipe
 
 _LOGGER = logging.getLogger(__name__)
+
+_BOX = vol.All([vol.All(vol.Coerce(float), vol.Range(min=0, max=1))], vol.Length(min=4, max=4))
 
 WsHandler = Callable[
     [HomeAssistant, websocket_api.ActiveConnection, dict[str, Any], RezeptbuchRuntime], Awaitable[None]
@@ -92,18 +95,21 @@ def _summary(item: dict[str, Any], signer: Signer) -> dict[str, Any]:
 @_with_runtime
 async def ws_info(hass, connection, msg, runtime) -> None:
     """Rechte und Einstellungen für das Panel."""
+    ai_entity: str | None = None
+    ai_problem: str | None = None
     try:
-        resolve_ai_task_entity(hass, runtime.ai_task_entity)
-        ai_available = True
-    except RezeptbuchError:
-        ai_available = False
+        ai_entity = resolve_ai_task_entity(hass, runtime.ai_task_entity)
+    except RezeptbuchError as err:
+        ai_problem = err.translation_key
     connection.send_result(
         msg["id"],
         {
             "version": VERSION,
             "is_admin": connection.user.is_admin,
             "default_servings": runtime.default_servings,
-            "ai_task_available": ai_available,
+            "ai_task_available": ai_entity is not None,
+            "ai_task_entity": ai_entity,
+            "ai_task_problem": ai_problem,
         },
     )
 
@@ -285,6 +291,25 @@ async def ws_recipe_delete(hass, connection, msg, runtime) -> None:
     connection.send_result(msg["id"], {"deleted": True})
 
 
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "rezeptbuch/recipe/set_cover",
+        vol.Required("recipe_id"): int,
+        vol.Required("path"): vol.Any(None, str),
+        vol.Optional("crop"): vol.Any(None, _BOX),
+    }
+)
+@websocket_api.async_response
+@_with_runtime
+async def ws_recipe_set_cover(hass, connection, msg, runtime) -> None:
+    """Titelbild aus einem Bild des Rezepts (Kopie bzw. Ausschnitt); path None = entfernen."""
+    path = await async_set_recipe_cover(
+        hass, runtime.db, runtime.storage, msg["recipe_id"], source=msg["path"], box=msg.get("crop")
+    )
+    await _refresh(runtime)
+    connection.send_result(msg["id"], {"image_url": Signer(hass, connection.refresh_token_id).url(path)})
+
+
 # ---------------------------------------------------------------------------
 # Kategorien & Tags
 # ---------------------------------------------------------------------------
@@ -383,10 +408,17 @@ async def ws_category_delete(hass, connection, msg, runtime) -> None:
 def _draft_view(draft: dict[str, Any], signer: Signer) -> dict[str, Any]:
     data = dict(draft["data"])
     version = VersionData.from_dict(data.get("version"))
-    images = list(dict.fromkeys([*(draft["image_paths"] or []), *([data["image"]] if data.get("image") else [])]))
+    pages = list(draft["image_paths"] or [])
+    images = list(dict.fromkeys([*pages, *([data["image"]] if data.get("image") else [])]))
+    dish = data.get("dish_photo")
     return {
         "id": draft["id"],
         "source_type": draft["source_type"],
+        "status": data.get("status") or "recognized",
+        "last_error": data.get("last_error"),
+        "pages": [{"path": p, "url": signer.url(p)} for p in pages],
+        "dish_photo": {"path": dish["path"], "box": dish["box"]} if dish and dish.get("path") in pages else None,
+        "no_cover": bool(data.get("no_cover")),
         "created": draft["created"],
         "updated": draft["updated"],
         "title": data.get("title") or "",
@@ -460,6 +492,8 @@ async def ws_draft_update(hass, connection, msg, runtime) -> None:
         for key in ("title", "description", "image", "category_ids", "tags"):
             if key in msg:
                 changes[key] = msg[key]
+        if "image" in msg:
+            changes["no_cover"] = msg["image"] is None
         return drafts.update_draft(conn, msg["draft_id"], changes)
 
     draft = await runtime.db.run(_update)
@@ -477,11 +511,67 @@ async def ws_draft_update(hass, connection, msg, runtime) -> None:
 @_with_runtime
 async def ws_draft_confirm(hass, connection, msg, runtime) -> None:
     """Entwurf als Rezept übernehmen."""
-    result = await runtime.db.run(
-        drafts.confirm_draft, msg["draft_id"], None, user_id=connection.user.id, allow_duplicate=msg["allow_duplicate"]
+    result = await async_confirm_draft(
+        hass,
+        runtime.db,
+        runtime.storage,
+        msg["draft_id"],
+        user_id=connection.user.id,
+        allow_duplicate=msg["allow_duplicate"],
     )
     await _refresh(runtime)
     connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "rezeptbuch/draft/create"})
+@websocket_api.async_response
+@_with_runtime
+async def ws_draft_create(hass, connection, msg, runtime) -> None:
+    """Leeren Entwurf zum manuellen Erfassen anlegen."""
+    data = {"title": "", "version": VersionData().to_dict(), "category_ids": [], "tags": [], "warnings": []}
+    draft_id = await runtime.db.run(drafts.create_draft, SOURCE_MANUAL, data, user_id=connection.user.id)
+    draft = await runtime.db.run(drafts.get_draft, draft_id)
+    connection.send_result(msg["id"], _draft_view(draft, Signer(hass, connection.refresh_token_id)))
+
+
+@websocket_api.websocket_command({vol.Required("type"): "rezeptbuch/draft/recognize", vol.Required("draft_id"): int})
+@websocket_api.async_response
+@_with_runtime
+async def ws_draft_recognize(hass, connection, msg, runtime) -> None:
+    """Fotos eines Entwurfs per KI auswerten (der Entwurf bleibt bei Fehlern erhalten)."""
+    result = await async_recognize_draft(
+        hass, runtime.db, runtime.storage, msg["draft_id"], ai_task_entity=runtime.ai_task_entity
+    )
+    connection.send_result(msg["id"], _draft_view(result["draft"], Signer(hass, connection.refresh_token_id)))
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "rezeptbuch/draft/pages", vol.Required("draft_id"): int, vol.Required("paths"): [str]}
+)
+@websocket_api.async_response
+@_with_runtime
+async def ws_draft_pages(hass, connection, msg, runtime) -> None:
+    """Seiten eines Foto-Entwurfs umsortieren oder entfernen."""
+    draft = await async_set_draft_pages(hass, runtime.db, runtime.storage, msg["draft_id"], msg["paths"])
+    connection.send_result(msg["id"], _draft_view(draft, Signer(hass, connection.refresh_token_id)))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "rezeptbuch/draft/set_cover",
+        vol.Required("draft_id"): int,
+        vol.Required("path"): vol.Any(None, str),
+        vol.Optional("crop"): vol.Any(None, _BOX),
+    }
+)
+@websocket_api.async_response
+@_with_runtime
+async def ws_draft_set_cover(hass, connection, msg, runtime) -> None:
+    """Titelbild eines Entwurfs wählen, optional zugeschnitten (path None = kein Bild)."""
+    draft = await async_set_draft_cover(
+        hass, runtime.db, runtime.storage, msg["draft_id"], msg["path"], msg.get("crop")
+    )
+    connection.send_result(msg["id"], _draft_view(draft, Signer(hass, connection.refresh_token_id)))
 
 
 @websocket_api.websocket_command({vol.Required("type"): "rezeptbuch/draft/discard", vol.Required("draft_id"): int})
@@ -552,6 +642,7 @@ COMMANDS = (
     ws_recipe_rate,
     ws_recipe_annotate,
     ws_recipe_delete,
+    ws_recipe_set_cover,
     ws_categories,
     ws_tags,
     ws_category_create,
@@ -563,6 +654,10 @@ COMMANDS = (
     ws_draft_update,
     ws_draft_confirm,
     ws_draft_discard,
+    ws_draft_create,
+    ws_draft_recognize,
+    ws_draft_pages,
+    ws_draft_set_cover,
     ws_import_url,
     ws_shopping_add,
 )

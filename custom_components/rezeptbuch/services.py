@@ -22,7 +22,8 @@ import voluptuous as vol
 
 from .const import DOMAIN, SIGNAL_SHOPPING_UPDATED
 from .coordinator import recipe_summary
-from .db import ConflictError, DatabaseError, NotFoundError, categories as cats, drafts, ratings, recipes
+from .db import ConflictError, DatabaseError, NotFoundError, categories as cats, ratings, recipes
+from .draft_actions import async_confirm_draft
 from .errors import AiTaskFailed, FetchFailed, RezeptbuchError
 from .images import async_delete_images
 from .importer.photo import async_import_photos
@@ -209,8 +210,8 @@ async def _confirm(
     user_id: str | None,
     allow_duplicate: bool,
 ) -> dict[str, Any]:
-    result = await runtime.db.run(
-        drafts.confirm_draft, draft_id, overrides, user_id=user_id, allow_duplicate=allow_duplicate
+    result = await async_confirm_draft(
+        hass, runtime.db, runtime.storage, draft_id, overrides, user_id=user_id, allow_duplicate=allow_duplicate
     )
     await _refresh(hass, runtime)
     recipe = await runtime.db.run(recipes.get_recipe, result["recipe_id"])

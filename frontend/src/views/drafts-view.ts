@@ -86,9 +86,12 @@ export class RbDraftsView extends LitElement {
             ? html`<img src=${thumb.url} alt="" loading="lazy" />`
             : html`<span class="ph"><rb-icon .path=${mdiFileDocumentEditOutline}></rb-icon></span>`}
           <div class="grow">
-            <div><strong>${d.title || "–"}</strong></div>
+            <div><strong>${d.title || t("drafts.untitled")}</strong></div>
             <div class="muted row">
               <span>${source[d.source_type]} · ${formatDate(language, d.created)}</span>
+              ${d.status === "pending"
+                ? html`<span class="chip">${t("drafts.pending", { n: d.pages.length })}</span>`
+                : nothing}
               ${d.warnings.length
                 ? html`<span class="row warn"><rb-icon .path=${mdiAlertOutline}></rb-icon>${d.warnings.length}</span>`
                 : nothing}

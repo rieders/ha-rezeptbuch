@@ -11,6 +11,9 @@ export const shared = css`
   * {
     box-sizing: border-box;
   }
+  [hidden] {
+    display: none !important;
+  }
   .card {
     background: var(--card-background-color, #fff);
     border-radius: var(--ha-card-border-radius, 12px);
@@ -134,5 +137,38 @@ export const shared = css`
   }
   img {
     max-width: 100%;
+  }
+`;
+
+// Vollbild-Dialoge (Zuschneiden, Bildansicht, Titelbild, Kochmodus-Abschluss …)
+export const dialogStyles = css`
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    background: rgba(0, 0, 0, 0.6);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    padding-top: calc(12px + env(safe-area-inset-top, 0));
+    padding-bottom: calc(12px + env(safe-area-inset-bottom, 0));
+  }
+  .dialog {
+    background: var(--card-background-color, #fff);
+    color: var(--primary-text-color);
+    border-radius: var(--ha-card-border-radius, 12px);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+    width: min(720px, 100%);
+    max-height: 100%;
+    overflow: auto;
+    padding: 16px;
+  }
+  .dialog .actions {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    margin-top: 16px;
   }
 `;

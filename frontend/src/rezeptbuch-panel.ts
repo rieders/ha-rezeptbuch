@@ -5,6 +5,7 @@ import "./components/rb-icon";
 import "./components/rb-timer-bar";
 import type { PanelContext } from "./context";
 import { translator } from "./i18n";
+import { type PendingImport, clearPending, loadPending } from "./pending";
 import { type Route, navigate, parseRoute } from "./router";
 import { shared } from "./styles";
 import type { HomeAssistant, PanelInfo, PanelRoute } from "./types";
@@ -23,6 +24,7 @@ export class RezeptbuchPanel extends LitElement {
     _info: { state: true },
     _toast: { state: true },
     _ctx: { state: true },
+    _resume: { state: true },
   };
   declare hass: HomeAssistant;
   declare narrow: boolean;
@@ -30,6 +32,7 @@ export class RezeptbuchPanel extends LitElement {
   declare _info: PanelInfo | null;
   declare _toast: string;
   declare _ctx: PanelContext | null;
+  declare _resume: PendingImport | null;
   private _api = new Api(() => this.hass);
   private _language = "";
   private _toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -40,6 +43,7 @@ export class RezeptbuchPanel extends LitElement {
     this._info = null;
     this._toast = "";
     this._ctx = null;
+    this._resume = null;
   }
 
   override willUpdate(changed: Map<string, unknown>): void {
@@ -61,11 +65,38 @@ export class RezeptbuchPanel extends LitElement {
     }
   }
 
-  override firstUpdated(): void {
+  private _started = false;
+
+  override updated(): void {
+    // erst starten, wenn HA das hass-Objekt gesetzt hat (kann nach dem ersten Rendern kommen)
+    if (this._started || !this.hass) return;
+    this._started = true;
     void this._api
       .info()
       .then((info) => (this._info = info))
       .catch(() => (this._info = null));
+    void this.checkResume();
+  }
+
+  /** Wurde die App mitten im Foto-Import beendet? Dann beim Öffnen fortsetzen anbieten. */
+  private async checkResume() {
+    const pending = loadPending();
+    if (!pending) return;
+    try {
+      await this._api.draft(pending.draftId);
+      this._resume = pending;
+    } catch (err) {
+      if (toApiError(err).code === "draft_not_found") clearPending(pending.draftId); // Entwurf gibt es nicht mehr
+    }
+  }
+
+  private continueImport() {
+    const pending = this._resume;
+    this._resume = null;
+    if (!pending) return;
+    const prefix = this.route?.prefix ?? "/rezeptbuch";
+    history.pushState(null, "", `${prefix}${pending.path}`);
+    window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
   }
 
   private showToast(message: string) {
@@ -131,6 +162,13 @@ export class RezeptbuchPanel extends LitElement {
         z-index: 3;
         padding-bottom: env(safe-area-inset-bottom, 0);
       }
+      .resume {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        margin-bottom: 12px;
+      }
       .toast {
         position: fixed;
         left: 50%;
@@ -176,7 +214,16 @@ export class RezeptbuchPanel extends LitElement {
         ${nav("list", mdiBookOpenPageVariant, t("nav.recipes"))}
         ${nav("drafts", mdiFileDocumentEditOutline, t("nav.drafts"))} ${nav("import", mdiPlus, t("nav.import"))}
       </header>
-      <main>${this.renderView(route, ctx)}</main>
+      <main>
+        ${this._resume && this.route?.path !== this._resume.path
+          ? html`<div class="warning resume" role="alert">
+              <span class="grow">${t("resume.text")}</span>
+              <button class="primary" @click=${this.continueImport}>${t("resume.continue")}</button>
+              <button @click=${() => (this._resume = null)}>${t("resume.later")}</button>
+            </div>`
+          : ""}
+        ${this.renderView(route, ctx)}
+      </main>
       <rb-timer-bar .t=${t}></rb-timer-bar>
       ${this._toast ? html`<div class="toast" role="status">${this._toast}</div>` : ""}
     `;

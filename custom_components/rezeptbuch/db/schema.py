@@ -263,7 +263,30 @@ MIGRATION_2 = [
     "ALTER TABLE shopping_items ADD COLUMN offer_id INTEGER REFERENCES offers(id) ON DELETE SET NULL",
 ]
 
-MIGRATIONS: list[list[str]] = [MIGRATION_1, MIGRATION_2]
+# Foto-Importe vor 0.2 hatten kein Titelbild: erstes Quellfoto wird Titelbild
+# (gleiche Datei; Dateien werden nur gelöscht, wenn nichts mehr darauf verweist).
+MIGRATION_3 = [
+    """
+    INSERT INTO recipe_images (recipe_id, path, kind, position, created)
+    SELECT r.id,
+           (SELECT s.path FROM recipe_images s
+             WHERE s.recipe_id = r.id AND s.kind = 'source_photo' ORDER BY s.position, s.id LIMIT 1),
+           'cover', 0, strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
+    FROM recipes r
+    WHERE r.image IS NULL
+      AND EXISTS (SELECT 1 FROM recipe_images s WHERE s.recipe_id = r.id AND s.kind = 'source_photo')
+      AND NOT EXISTS (SELECT 1 FROM recipe_images c WHERE c.recipe_id = r.id AND c.kind = 'cover')
+    """,
+    """
+    UPDATE recipes SET image = (
+        SELECT c.path FROM recipe_images c WHERE c.recipe_id = recipes.id AND c.kind = 'cover'
+        ORDER BY c.id DESC LIMIT 1)
+    WHERE image IS NULL
+      AND EXISTS (SELECT 1 FROM recipe_images c WHERE c.recipe_id = recipes.id AND c.kind = 'cover')
+    """,
+]
+
+MIGRATIONS: list[list[str]] = [MIGRATION_1, MIGRATION_2, MIGRATION_3]
 SCHEMA_VERSION = len(MIGRATIONS)
 
 

@@ -1,11 +1,15 @@
-import { mdiArrowLeft, mdiCheck, mdiDelete } from "@mdi/js";
+import { mdiArrowLeft, mdiCheck, mdiCrop, mdiDelete, mdiImagePlus, mdiRobotOutline } from "@mdi/js";
 import { LitElement, css, html, nothing } from "lit";
+import "../components/rb-cropper";
 import "../components/rb-icon";
+import "../components/rb-lightbox";
 import { type PanelContext, flattenCategories } from "../context";
 import { splitLines, splitSteps, splitTags } from "../format";
 import { errorText } from "../i18n";
+import { downscale } from "../image";
+import { clearPending, savePending } from "../pending";
 import { shared } from "../styles";
-import type { CategoryTree, Draft } from "../types";
+import type { Box, CategoryTree, Draft } from "../types";
 
 interface Form {
   title: string;
@@ -53,6 +57,9 @@ export class RbDraftEditor extends LitElement {
     _busy: { state: true },
     _duplicate: { state: true },
     _confirmDiscard: { state: true },
+    _crop: { state: true },
+    _lightbox: { state: true },
+    _hideDish: { state: true },
   };
   declare ctx: PanelContext;
   declare draftId: number;
@@ -63,6 +70,9 @@ export class RbDraftEditor extends LitElement {
   declare _busy: boolean;
   declare _duplicate: boolean;
   declare _confirmDiscard: boolean;
+  declare _crop: { path: string; url: string; box: Box | null } | null;
+  declare _lightbox: number | null;
+  declare _hideDish: boolean;
 
   constructor() {
     super();
@@ -73,6 +83,9 @@ export class RbDraftEditor extends LitElement {
     this._busy = false;
     this._duplicate = false;
     this._confirmDiscard = false;
+    this._crop = null;
+    this._lightbox = null;
+    this._hideDish = false;
   }
 
   override updated(changed: Map<string, unknown>): void {
@@ -86,6 +99,8 @@ export class RbDraftEditor extends LitElement {
       this._draft = draft;
       this._form = toForm(draft);
       this._tree = tree;
+      // Foto-Entwürfe merken: beendet Android die App (z. B. Kamera), geht es hier weiter
+      if (draft.source_type === "photo") savePending(draft.id, `/entwurf/${draft.id}`);
     } catch (err) {
       this._error = errorText(this.ctx.t, this.ctx.fail(err));
     }
@@ -133,6 +148,7 @@ export class RbDraftEditor extends LitElement {
     try {
       if (!(await this.save())) return;
       const result = await this.ctx.api.confirmDraft(this.draftId, allowDuplicate);
+      clearPending(this.draftId);
       this.ctx.go({ view: "recipe", recipeId: result.recipe_id });
     } catch (err) {
       const e = this.ctx.fail(err);
@@ -152,8 +168,70 @@ export class RbDraftEditor extends LitElement {
     this._busy = true;
     try {
       await this.ctx.api.discardDraft(this.draftId);
+      clearPending(this.draftId);
       this.ctx.toast(this.ctx.t("draft.discarded"));
       this.ctx.go({ view: "drafts" });
+    } catch (err) {
+      this.ctx.toast(errorText(this.ctx.t, this.ctx.fail(err)));
+    } finally {
+      this._busy = false;
+    }
+  }
+
+  /** Server-Antwort übernehmen, ohne ungespeicherte Eingaben im Formular zu verlieren. */
+  private applyImages(draft: Draft) {
+    this._draft = draft;
+    if (this._form) this._form = { ...this._form, image: draft.image };
+  }
+
+  private async recognize() {
+    this._busy = true;
+    try {
+      await this.save();
+      const draft = await this.ctx.api.recognize(this.draftId);
+      this._draft = draft;
+      this._form = toForm(draft);
+    } catch (err) {
+      this.ctx.toast(errorText(this.ctx.t, this.ctx.fail(err)));
+      await this.load();
+    } finally {
+      this._busy = false;
+    }
+  }
+
+  private async pickCover(path: string | null) {
+    this.set("image", path);
+    try {
+      this.applyImages(await this.ctx.api.setDraftCover(this.draftId, path));
+    } catch (err) {
+      this.ctx.toast(errorText(this.ctx.t, this.ctx.fail(err)));
+    }
+  }
+
+  private async applyCrop(box: Box) {
+    const crop = this._crop;
+    this._crop = null;
+    if (!crop) return;
+    this._busy = true;
+    try {
+      this.applyImages(await this.ctx.api.setDraftCover(this.draftId, crop.path, box));
+      this._hideDish = true;
+    } catch (err) {
+      this.ctx.toast(errorText(this.ctx.t, this.ctx.fail(err)));
+    } finally {
+      this._busy = false;
+    }
+  }
+
+  private async uploadCover(e: Event) {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    this._busy = true;
+    try {
+      const result = await this.ctx.api.uploadImage("draft_cover", this.draftId, await downscale(file));
+      if (result.draft) this.applyImages(result.draft);
     } catch (err) {
       this.ctx.toast(errorText(this.ctx.t, this.ctx.fail(err)));
     } finally {
@@ -235,6 +313,48 @@ export class RbDraftEditor extends LitElement {
         object-fit: cover;
         border-radius: 8px;
       }
+      .images label.selected img,
+      .images label.selected .none {
+        outline: 3px solid var(--primary-color);
+        outline-offset: 2px;
+      }
+      .none {
+        width: 110px;
+        height: 110px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        border-radius: 8px;
+        border: 1px dashed var(--divider-color);
+      }
+      .pages {
+        display: flex;
+        gap: 8px;
+        overflow-x: auto;
+        padding-bottom: 4px;
+        margin-bottom: 12px;
+      }
+      .pages button {
+        padding: 0;
+        border-radius: 8px;
+        overflow: hidden;
+        flex: none;
+        min-height: 0;
+      }
+      .pages img {
+        height: 120px;
+        width: auto;
+        display: block;
+      }
+      input[type="file"] {
+        display: none;
+      }
+      label.btn {
+        margin: 0;
+        font-size: 1rem;
+        color: var(--primary-text-color);
+      }
       .actions {
         position: sticky;
         bottom: 0;
@@ -266,6 +386,48 @@ export class RbDraftEditor extends LitElement {
         </button>
         <h1>${f.title || "–"}</h1>
       </div>
+      ${d.status === "pending"
+        ? html`<div class="warning row">
+            <span class="grow">
+              ${t("draft.pending")} ${d.last_error ? html`<br /><span class="muted">${d.last_error}</span>` : nothing}
+            </span>
+            <button
+              class="primary"
+              ?disabled=${this._busy || (this.ctx.info !== null && !this.ctx.info.ai_task_available)}
+              @click=${this.recognize}
+            >
+              <rb-icon .path=${mdiRobotOutline}></rb-icon>${this._busy ? t("import.analyzing") : t("import.analyze")}
+            </button>
+          </div>`
+        : nothing}
+      ${d.pages.length
+        ? html`<label>${t("recipe.original")}</label>
+            <div class="pages">
+              ${d.pages.map(
+                (p, i) =>
+                  html`<button aria-label=${t("import.page", { n: i + 1 })} @click=${() => (this._lightbox = i)}>
+                    ${p.url ? html`<img src=${p.url} alt="" />` : nothing}
+                  </button>`,
+              )}
+            </div>`
+        : nothing}
+      ${this._lightbox !== null
+        ? html`<rb-lightbox
+            .t=${t}
+            .images=${d.pages.map((p, i) => ({ url: p.url, label: t("import.page", { n: i + 1 }) }))}
+            .index=${this._lightbox}
+            @close=${() => (this._lightbox = null)}
+          ></rb-lightbox>`
+        : nothing}
+      ${this._crop
+        ? html`<rb-cropper
+            .t=${t}
+            .src=${this._crop.url}
+            .box=${this._crop.box}
+            @crop=${(e: CustomEvent<Box>) => this.applyCrop(e.detail)}
+            @cancel=${() => (this._crop = null)}
+          ></rb-cropper>`
+        : nothing}
       ${d.warnings.length
         ? html`<div class="warning">
             <strong>${t("draft.warnings")}</strong>
@@ -376,27 +538,48 @@ export class RbDraftEditor extends LitElement {
 
   private renderImages(d: Draft, f: Form) {
     const { t } = this.ctx;
-    if (!d.images.length) return nothing;
+    const selected = d.images.find((i) => i.path === f.image);
+    const dish = d.dish_photo;
+    const dishPage = dish ? d.pages.findIndex((p) => p.path === dish.path) : -1;
+    const dishUrl = dishPage >= 0 ? d.pages[dishPage].url : null;
+    const coverIsCrop = !!f.image && !d.pages.some((p) => p.path === f.image);
     return html`<label>${t("draft.image")}</label>
+      ${dish && dishUrl && !this._hideDish && !coverIsCrop
+        ? html`<div class="warning row">
+            <span class="grow">${t("draft.dish_found", { n: dishPage + 1 })}</span>
+            <button @click=${() => (this._crop = { path: dish.path, url: dishUrl, box: dish.box })}>
+              <rb-icon .path=${mdiCrop}></rb-icon>${t("draft.dish_crop")}
+            </button>
+            <button @click=${() => (this._hideDish = true)}>${t("draft.dish_no")}</button>
+          </div>`
+        : nothing}
       <div class="images">
-        <label>
-          <span style="width:110px;height:110px;display:flex;align-items:center;justify-content:center" class="muted"
-            >${t("draft.no_image")}</span
-          >
-          <input type="radio" name="img" .checked=${!f.image} @change=${() => this.set("image", null)} />
+        <label class=${f.image ? "" : "selected"}>
+          <span class="none muted">${t("draft.no_image")}</span>
+          <input type="radio" name="img" .checked=${!f.image} @change=${() => this.pickCover(null)} />
         </label>
         ${d.images.map(
           (img) =>
-            html`<label>
+            html`<label class=${f.image === img.path ? "selected" : ""}>
               ${img.url ? html`<img src=${img.url} alt="" />` : nothing}
               <input
                 type="radio"
                 name="img"
                 .checked=${f.image === img.path}
-                @change=${() => this.set("image", img.path)}
+                @change=${() => this.pickCover(img.path)}
               />
             </label>`,
         )}
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button
+          ?disabled=${!selected?.url || this._busy}
+          @click=${() => selected?.url && (this._crop = { path: selected.path, url: selected.url, box: null })}
+        >
+          <rb-icon .path=${mdiCrop}></rb-icon>${t("draft.crop")}
+        </button>
+        <label class="btn" for="cover-file"><rb-icon .path=${mdiImagePlus}></rb-icon>${t("draft.upload_cover")}</label>
+        <input id="cover-file" type="file" accept="image/*" ?disabled=${this._busy} @change=${this.uploadCover} />
       </div>`;
   }
 }

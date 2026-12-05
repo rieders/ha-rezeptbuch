@@ -279,6 +279,144 @@ async def test_photo_upload(hass: HomeAssistant, rb_entry: MockConfigEntry, hass
     assert resp.status == 400 and (await resp.json())["code"] == "invalid_image"
 
 
+def _ai(hass: HomeAssistant, data: dict | None = None) -> None:
+    ai = data or json.loads((AI_FIXTURES / "clean.json").read_text("utf-8"))
+
+    async def _fake(call: ServiceCall) -> dict:
+        return ai
+
+    hass.services.async_register("ai_task", "generate_data", _fake, supports_response=SupportsResponse.ONLY)
+    hass.states.async_set("ai_task.ki", "unknown")
+
+
+async def test_info_explains_missing_ai(hass: HomeAssistant, ws) -> None:
+    info = (await ws("info"))["result"]
+    assert info["ai_task_available"] is False and info["ai_task_problem"] == "no_ai_task_entity"
+    _ai(hass)
+    info = (await ws("info"))["result"]
+    assert info["ai_task_available"] and info["ai_task_entity"] == "ai_task.ki" and info["ai_task_problem"] is None
+
+
+async def test_photo_draft_upload_then_recognize(
+    hass: HomeAssistant, ws, rb_entry: MockConfigEntry, hass_client
+) -> None:
+    """Smoke-Test (Kamera): Fotos werden sofort gespeichert, die KI läuft danach getrennt."""
+    client = await hass_client()
+    form = aiohttp.FormData()
+    form.add_field("photo", jpeg(), filename="seite1.jpg", content_type="image/jpeg")
+    resp = await client.post("/api/rezeptbuch/draft/photo", data=form)
+    assert resp.status == 200, await resp.text()
+    draft = (await resp.json())["draft"]
+    assert draft["status"] == "pending" and len(draft["pages"]) == 1
+    assert draft["image"] == draft["pages"][0]["path"] and "authSig=" in draft["pages"][0]["url"]
+
+    form = aiohttp.FormData()
+    form.add_field("draft_id", str(draft["id"]))
+    form.add_field("photo", jpeg((80, 50)), filename="seite2.jpg", content_type="image/jpeg")
+    resp = await client.post("/api/rezeptbuch/draft/photo", data=form)
+    draft = (await resp.json())["draft"]
+    assert len(draft["pages"]) == 2
+    first, second = (p["path"] for p in draft["pages"])
+
+    listed = (await ws("drafts"))["result"]["drafts"]
+    assert listed[0]["id"] == draft["id"] and listed[0]["status"] == "pending"
+
+    msg = await ws("draft/recognize", draft_id=draft["id"])
+    assert msg["error"]["code"] == "no_ai_task_entity"
+    assert (await ws("draft/get", draft_id=draft["id"]))["success"]  # Entwurf bleibt
+
+    reordered = (await ws("draft/pages", draft_id=draft["id"], paths=[second, first]))["result"]
+    assert [p["path"] for p in reordered["pages"]] == [second, first]
+
+    _ai(hass)
+    recognized = (await ws("draft/recognize", draft_id=draft["id"]))["result"]
+    assert recognized["status"] == "recognized" and recognized["title"] == "Zwetschgenkuchen vom Blech"
+
+    cropped = await ws("draft/set_cover", draft_id=draft["id"], path=first, crop=[0, 0, 0.5, 0.5])
+    assert cropped["success"], cropped
+    cover = cropped["result"]["image"]
+    assert cover not in (first, second) and any(i["path"] == cover for i in cropped["result"]["images"])
+    bad = await ws("draft/set_cover", draft_id=draft["id"], path=first, crop=[0, 0, 2, 0.5])
+    assert not bad["success"]
+
+    confirmed = (await ws("draft/confirm", draft_id=draft["id"]))["result"]
+    recipe = (await ws("recipe/get", recipe_id=confirmed["recipe_id"]))["result"]
+    assert recipe["image_url"] and "authSig=" in recipe["image_url"]
+    assert sorted(i["kind"] for i in recipe["images"]) == ["cover", "source_photo", "source_photo"]
+    item = (await ws("recipes/list"))["result"]["items"][0]
+    assert item["image_url"]
+
+    # Titelbild am Rezept aus einem Quellfoto neu zuschneiden bzw. entfernen
+    source = next(i for i in recipe["images"] if i["kind"] == "source_photo")
+    msg = await ws("recipe/set_cover", recipe_id=recipe["id"], path=source["path"], crop=[0.1, 0.1, 0.9, 0.9])
+    assert msg["success"] and msg["result"]["image_url"]
+    msg = await ws("recipe/set_cover", recipe_id=recipe["id"], path=None)
+    assert msg["success"] and msg["result"]["image_url"] is None
+
+
+async def test_draft_photo_upload_errors(hass: HomeAssistant, ws, rb_entry: MockConfigEntry, hass_client) -> None:
+    client = await hass_client()
+    form = aiohttp.FormData()
+    form.add_field("photo", b"kein bild", filename="x.jpg", content_type="image/jpeg")
+    resp = await client.post("/api/rezeptbuch/draft/photo", data=form)
+    assert resp.status == 400 and (await resp.json())["code"] == "invalid_image"
+    assert (await ws("drafts"))["result"]["drafts"] == []
+    assert [p for p in rb_entry.runtime_data.storage.images_dir.rglob("*") if p.is_file()] == []
+
+    form = aiohttp.FormData()
+    form.add_field("draft_id", "999")
+    form.add_field("photo", jpeg(), filename="x.jpg", content_type="image/jpeg")
+    resp = await client.post("/api/rezeptbuch/draft/photo", data=form)
+    assert resp.status == 400 and (await resp.json())["code"] == "draft_not_found"
+
+    manual = (await ws("draft/create"))["result"]
+    form = aiohttp.FormData()
+    form.add_field("draft_id", str(manual["id"]))
+    form.add_field("photo", jpeg(), filename="x.jpg", content_type="image/jpeg")
+    resp = await client.post("/api/rezeptbuch/draft/photo", data=form)
+    assert resp.status == 400 and (await resp.json())["code"] == "invalid_input"
+
+
+async def test_image_upload_targets(hass: HomeAssistant, ws, rb_entry: MockConfigEntry, hass_client) -> None:
+    client = await hass_client()
+    rid = await add_recipe(rb_entry, with_image=True)
+    storage = rb_entry.runtime_data.storage
+    old = (await rb_entry.runtime_data.db.run(recipes.get_recipe, rid))["image"]
+
+    def form(target: str, target_id: int, data: bytes | None = None) -> aiohttp.FormData:
+        f = aiohttp.FormData()
+        f.add_field("target", target)
+        f.add_field("id", str(target_id))
+        f.add_field("photo", data or jpeg((90, 60)), filename="x.jpg", content_type="image/jpeg")
+        return f
+
+    resp = await client.post("/api/rezeptbuch/upload", data=form("recipe_cover", rid))
+    assert resp.status == 200, await resp.text()
+    body = await resp.json()
+    recipe = await rb_entry.runtime_data.db.run(recipes.get_recipe, rid)
+    assert recipe["image"] == body["path"] != old and not storage.image_path(old).exists()
+
+    # Foto vom eigenen Ergebnis am Kochprotokoll
+    log_id = (await ws("recipe/rate", recipe_id=rid, stars=4))["result"]["cook_log_id"]
+    resp = await client.post("/api/rezeptbuch/upload", data=form("cook_photo", log_id))
+    assert resp.status == 200
+    history = (await ws("recipe/get", recipe_id=rid))["result"]["history"]
+    assert history[0]["photo_url"] and "authSig=" in history[0]["photo_url"]
+
+    draft = (await ws("draft/create"))["result"]
+    assert draft["source_type"] == "manual" and draft["title"] == ""
+    resp = await client.post("/api/rezeptbuch/upload", data=form("draft_cover", draft["id"]))
+    body = await resp.json()
+    assert body["draft"]["image"] == body["path"]
+
+    resp = await client.post("/api/rezeptbuch/upload", data=form("unbekannt", rid))
+    assert resp.status == 400
+    resp = await client.post("/api/rezeptbuch/upload", data=form("recipe_cover", 999))
+    assert resp.status == 404
+    resp = await client.post("/api/rezeptbuch/upload", data=form("recipe_cover", rid, b"kaputt"))
+    assert resp.status == 400 and (await resp.json())["code"] == "invalid_image"
+
+
 async def test_upload_requires_auth(hass: HomeAssistant, rb_entry: MockConfigEntry, hass_client_no_auth) -> None:
     client = await hass_client_no_auth()
     resp = await client.post("/api/rezeptbuch/import/photo", data=aiohttp.FormData({"photo": "x"}))

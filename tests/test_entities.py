@@ -297,7 +297,7 @@ async def test_diagnostics_without_recipe_content(hass: HomeAssistant, rb_entry:
     text = json.dumps(diag, ensure_ascii=False)
     for secret in ("Geheimes Familienrezept", "Oma", "Mehl", "Omas Ideen"):
         assert secret not in text
-    assert diag["database"]["schema_version"] == diag["database"]["schema_version_expected"] == 2
+    assert diag["database"]["schema_version"] == diag["database"]["schema_version_expected"] == 3
     assert diag["database"]["counts"]["recipes"] == 1
     assert diag["database"]["counts"]["recipes_by_source"] == {"manual": 1}
     assert diag["entry"]["options"]["idea_sensors"] == [{"period": "daily"}]

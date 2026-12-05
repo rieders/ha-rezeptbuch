@@ -91,3 +91,65 @@ async def async_delete_images(hass: HomeAssistant, storage: Storage, paths: list
 
     if paths:
         await hass.async_add_executor_job(_delete)
+
+
+# ---------------------------------------------------------------------------
+# Titelbilder: Kopie bzw. Ausschnitt eines vorhandenen Bildes
+# ---------------------------------------------------------------------------
+
+COVER_MAX_DIMENSION = 1600
+MIN_CROP_FRACTION = 0.05
+
+
+def validate_box(box: list[float] | tuple[float, ...] | None) -> tuple[float, float, float, float] | None:
+    """Ausschnitt (links, oben, rechts, unten) als Anteile 0–1 prüfen."""
+    if box is None:
+        return None
+    if len(box) != 4:
+        raise InvalidImage("Ungültiger Bildausschnitt")
+    left, top, right, bottom = (min(1.0, max(0.0, float(v))) for v in box)
+    if right - left < MIN_CROP_FRACTION or bottom - top < MIN_CROP_FRACTION:
+        raise InvalidImage("Bildausschnitt ist zu klein")
+    return left, top, right, bottom
+
+
+def make_cover(data: bytes, box: tuple[float, float, float, float] | None = None) -> bytes:
+    """Titelbild (JPEG, max. 1600 px) aus einem Bild erzeugen, optional zugeschnitten. Blockierend."""
+    try:
+        with Image.open(BytesIO(data)) as img:
+            img = ImageOps.exif_transpose(img)
+            if box is not None:
+                w, h = img.size
+                img = img.crop((round(box[0] * w), round(box[1] * h), round(box[2] * w), round(box[3] * h)))
+            img.thumbnail((COVER_MAX_DIMENSION, COVER_MAX_DIMENSION), Image.Resampling.LANCZOS)
+            out = BytesIO()
+            img.convert("RGB").save(out, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+            return out.getvalue()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as err:
+        raise InvalidImage("Bild konnte nicht gelesen werden") from err
+
+
+async def async_make_cover(hass: HomeAssistant, storage: Storage, rel_path: str, box: list[float] | None = None) -> str:
+    """Titelbild als neue Datei aus einem gespeicherten Bild erzeugen; gibt den neuen Pfad zurück."""
+    checked = validate_box(box)
+
+    def _run() -> str:
+        try:
+            data = storage.image_path(rel_path).read_bytes()
+        except (OSError, ValueError) as err:
+            raise InvalidImage("Bild nicht gefunden") from err
+        return storage.write_image(make_cover(data, checked), "jpg")
+
+    return await hass.async_add_executor_job(_run)
+
+
+async def async_delete_unreferenced(hass: HomeAssistant, db, storage: Storage, paths: list[str]) -> list[str]:
+    """Nur Dateien löschen, auf die die Datenbank nicht mehr verweist (nach dem Commit aufrufen)."""
+    from .db.drafts import referenced_image_paths
+
+    if not paths:
+        return []
+    referenced = await db.run(referenced_image_paths)
+    unused = sorted({p for p in paths if p and p not in referenced})
+    await async_delete_images(hass, storage, unused)
+    return unused
