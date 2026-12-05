@@ -126,13 +126,33 @@ Bei jedem Punkt nebenbei prüfen: kein roter Fehler-Toast im Panel, keine Fehler
       werden zusammengefasst; vage Mengen („etwas Salz“) erscheinen nur einmal.
 
 ### Kochmodus auf dem Tablet
-- [ ] ⚠️ **Einen eigenen Kochmodus gibt es noch nicht, kommt mit Schritt 7b** (kein Vollbild, keine große
-      Schritt-für-Schritt-Ansicht, Bildschirm kann ausgehen). Testbar ist die Rezeptansicht
-      auf dem Tablet (auch in der Companion-App):
-- [ ] Layout im Hoch- und Querformat lesbar, nichts abgeschnitten.
+- [ ] Rezept öffnen → **Kochen** → Vollbild-Ansicht, ein Schritt pro Seite, große Schrift
+      (Tablet im Querformat und in der Companion-App).
+- [ ] Weiter/Zurück per Wischen, Knöpfen und (mit Tastatur) Pfeiltasten.
+- [ ] Zutaten links abhaken; auf dem Handy über **Zutaten** ein-/ausblenden.
+- [ ] Bildschirm geht während des Kochens nicht aus. Falls doch: erscheint der Hinweis
+      zur Bildschirm-Zeitsperre?
 - [ ] In einem Schritt mit Zeitangabe **Timer** starten → Timer-Leiste erscheint;
       Pause/Weiter/Beenden; nach Ablauf Ton bzw. Hinweis „Fertig: …“.
 - [ ] Zwei Timer parallel; Timer laufen weiter, wenn man zur Liste und zurück navigiert.
+- [ ] Nach dem letzten Schritt **Wie war's?**: Sterne, Kommentar, Foto vom Ergebnis →
+      Speichern. Mit Haken „Änderungen als neue Version speichern“ öffnet sich der Editor.
+
+### Bearbeiten, Versionen, Notizen
+- [ ] **Bearbeiten** → Zutat ändern, Änderungsnotiz eintragen → Speichern → neue Version
+      „Meine Version“ ist Standard; **Unterschiede zum Original** zeigt die Änderung farbig.
+- [ ] **Original** anwählen → unverändert. **Auf Original zurücksetzen** → Original ist Standard.
+- [ ] Notiz-Symbol neben einer Zutat bzw. einem Schritt → Notiz erscheint dort; löschen per ✕.
+- [ ] **Kategorien & Tags** im Rezept ändern; Klick auf einen Teil des Kategoriepfads
+      öffnet die gefilterte Liste.
+
+### Kategorien und Filter
+- [ ] Liste: Kategoriebaum links (Handy: Knopf **Kategorie**), Auf-/Zuklappen, Anzahl stimmt.
+- [ ] **Verwalten**: Kategorie anlegen, umbenennen, Icon (z. B. `mdi:pasta`) und Farbe setzen.
+- [ ] Als Admin: per Drag & Drop (PC) bzw. Pfeile/„Verschieben nach …“ (Tablet) verschieben;
+      eine Kategorie lässt sich nicht in ihre eigene Unterkategorie schieben. Löschen.
+- [ ] **Filter**: Mindestbewertung, „Noch nie gekocht“, „Seit 90 Tagen nicht gekocht“;
+      Breadcrumbs über der Liste, „Unterkategorien einbeziehen“ aus-/einschalten.
 
 ### Rezept löschen
 - [ ] Als **Administrator**: Rezept öffnen → **Rezept löschen** → bestätigen → verschwindet

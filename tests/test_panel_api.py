@@ -130,6 +130,100 @@ async def test_rate_and_annotate_use_connection_user(ws, rb_entry: MockConfigEnt
     assert bad["error"]["code"] == "invalid_input"
 
 
+async def test_edit_recipe_creates_new_version(ws, ws_user, rb_entry: MockConfigEntry) -> None:
+    """7b: Bearbeiten erzeugt immer eine neue Version; das Original bleibt unverändert."""
+    db = rb_entry.runtime_data.db
+    rid = await add_recipe(rb_entry)
+    recipe = (await ws("recipe/get", recipe_id=rid))["result"]
+    assert recipe["edit"]["ingredient_lines"] == ["200 g Mehl", "etwas Salz"]
+    assert recipe["edit"]["steps"][0]["timer_seconds"] == 1200
+    original = recipe["version"]["id"]
+
+    msg = await ws(
+        "recipe/save_version",
+        recipe_id=rid,
+        change_note="weniger Mehl",
+        servings=4,
+        ingredient_lines=["150 g Mehl", "etwas Salz", "1 TL Zimt"],
+        steps=[
+            {"text": "25 Minuten backen.", "timer_seconds": None},  # automatisch erkannt
+            {"text": "Abkühlen lassen, ca. 10 Minuten.", "timer_seconds": 0},  # ausdrücklich ohne Timer
+            {"text": "Servieren.", "timer_seconds": 90},
+            {"text": "   "},
+        ],
+    )
+    assert msg["success"], msg
+    v2 = msg["result"]["version_id"]
+    recipe = (await ws("recipe/get", recipe_id=rid))["result"]
+    assert recipe["version"]["id"] == v2 and recipe["version"]["label"] == "Meine Version"
+    assert [s["timer_seconds"] for s in recipe["version"]["data"]["steps"]] == [1500, None, 90]
+    assert (await db.run(versions.get_version, original))["data"]["ingredients"][0]["amount"] == 200
+    diff = (await ws("recipe/diff", old_version_id=original, new_version_id=v2))["result"]
+    assert "Mehl 200 g → 150 g" in diff["summary"]
+
+    # Kochmodus: Version mit dem Kochprotokoll verknüpft, nicht als Standard
+    log_id = (await ws("recipe/rate", recipe_id=rid, stars=5))["result"]["cook_log_id"]
+    v3 = (
+        await ws(
+            "recipe/save_version",
+            recipe_id=rid,
+            label="Für Gäste",
+            ingredient_lines=["300 g Mehl"],
+            steps=[{"text": "Backen."}],
+            cook_log_id=log_id,
+            make_default=False,
+        )
+    )["result"]["version_id"]
+    assert (await db.run(versions.get_version, v3))["cook_log_id"] == log_id
+    assert (await ws("recipe/get", recipe_id=rid))["result"]["version"]["id"] == v2
+
+    assert (await ws("recipe/reset_original", recipe_id=rid))["result"]["default_version_id"] == original
+    # fremde Version darf ein normaler Benutzer nicht löschen, das Original niemand
+    assert (await ws_user("version/delete", version_id=v3))["error"]["code"] == "unauthorized"
+    assert (await ws("version/delete", version_id=original))["error"]["code"] == "conflict"
+    assert (await ws("version/delete", version_id=v3))["success"]
+    bad = await ws("recipe/save_version", recipe_id=rid, ingredient_lines=[], steps=[], cook_log_id=99999)
+    assert bad["error"]["code"] == "invalid_input"
+
+
+async def test_recipe_update_categories_tags_and_notes(ws, ws_user, rb_entry: MockConfigEntry) -> None:
+    db = rb_entry.runtime_data.db
+    rid = await add_recipe(rb_entry)
+    kuchen = next(c["id"] for c in await db.run(cats.list_categories) if c["name"] == "Kuchen")
+    msg = await ws("recipe/update", recipe_id=rid, title="Hefezopf", category_ids=[kuchen], tags=["Ostern"])
+    assert msg["success"], msg
+    recipe = (await ws("recipe/get", recipe_id=rid))["result"]
+    assert recipe["title"] == "Hefezopf" and recipe["tags"] == ["Ostern"]
+    assert recipe["categories"][0]["path"] == ["Backen", "Kuchen"]
+    assert (await ws("recipe/update", recipe_id=rid, category_ids=[424242]))["error"]["code"] == "not_found"
+    assert (await ws("recipe/update", recipe_id=rid, title="  "))["error"]["code"] == "invalid_input"
+
+    # Inline-Notizen an Zutat und Schritt
+    vid = recipe["version"]["id"]
+    note = await ws(
+        "recipe/annotate",
+        recipe_id=rid,
+        text="Dinkelmehl geht auch",
+        target_type="ingredient",
+        target_index=0,
+        version_id=vid,
+    )
+    assert note["success"]
+    step_note = await ws_user(
+        "recipe/annotate", recipe_id=rid, text="Ofen vorheizen", target_type="step", target_index=0, version_id=vid
+    )
+    assert step_note["success"]
+    recipe = (await ws("recipe/get", recipe_id=rid))["result"]
+    assert {(a["target_type"], a["target_index"]) for a in recipe["annotations"]} == {("ingredient", 0), ("step", 0)}
+    # eigene Notizen löschen, fremde nur als Admin
+    assert (await ws_user("annotation/delete", annotation_id=note["result"]["annotation_id"]))["error"]["code"] == (
+        "unauthorized"
+    )
+    assert (await ws_user("annotation/delete", annotation_id=step_note["result"]["annotation_id"]))["success"]
+    assert (await ws("annotation/delete", annotation_id=note["result"]["annotation_id"]))["success"]
+    assert (await ws("annotation/delete", annotation_id=999))["error"]["code"] == "not_found"
+
+
 # --- Rechte --------------------------------------------------------------------------------
 
 

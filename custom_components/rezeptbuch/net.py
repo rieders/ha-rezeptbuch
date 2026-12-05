@@ -29,7 +29,7 @@ from .errors import BlockedAddress, FetchFailed, InvalidUrl, ResponseTooLarge
 
 _LOGGER = logging.getLogger(__name__)
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
     f"Chrome/131.0 Safari/537.36 HomeAssistant-Rezeptbuch/{VERSION}"

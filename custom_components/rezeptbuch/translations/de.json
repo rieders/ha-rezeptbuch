@@ -304,6 +304,10 @@
         "servings": {
           "name": "Portionen",
           "description": "Auf diese Portionenzahl umrechnen."
+        },
+        "photo": {
+          "name": "Foto",
+          "description": "Optional: Pfad zu einem Foto vom Ergebnis (muss in allowlist_external_dirs liegen)."
         }
       }
     },

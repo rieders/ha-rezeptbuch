@@ -29,11 +29,12 @@ from .errors import RezeptbuchError
 from .images import async_delete_images
 from .importer.photo import async_recognize_draft, resolve_ai_task_entity
 from .importer.url import async_import_url
-from .models import ValidationError, VersionData
+from .models import Step, ValidationError, VersionData
 from .net import VERSION
 from .runtime import RezeptbuchRuntime, async_get_runtime
 from .scaling import scale_version
 from .shopping_list import add_recipe
+from .timers import detect_timer_seconds
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -191,7 +192,157 @@ async def ws_recipe_get(hass, connection, msg, runtime) -> None:
     recipe["history"] = [
         {**h, "user_name": names.get(h["user_id"]), "photo_url": signer.url(h.get("photo"))} for h in history
     ]
+    # unskalierte Daten für den Editor (Zutaten als Textzeilen, Schritte mit Timer)
+    recipe["edit"] = {"ingredient_lines": ingredient_lines(data), "steps": [st.to_dict() for st in data.steps]}
     connection.send_result(msg["id"], recipe)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "rezeptbuch/recipe/update",
+        vol.Required("recipe_id"): int,
+        vol.Optional("title"): str,
+        vol.Optional("description"): str,
+        vol.Optional("category_ids"): [int],
+        vol.Optional("tags"): [str],
+    }
+)
+@websocket_api.async_response
+@_with_runtime
+async def ws_recipe_update(hass, connection, msg, runtime) -> None:
+    """Nicht versionierte Angaben ändern: Titel, Beschreibung, Kategorien, Tags."""
+
+    def _update(conn) -> None:
+        recipes.update_recipe(conn, msg["recipe_id"], title=msg.get("title"), description=msg.get("description"))
+        if "category_ids" in msg:
+            cats.set_recipe_categories(conn, msg["recipe_id"], msg["category_ids"])
+            recipes.refresh_fts(conn, msg["recipe_id"])
+        if "tags" in msg:
+            recipes.set_tags(conn, msg["recipe_id"], msg["tags"])
+
+    await runtime.db.run(_update)
+    await _refresh(runtime)
+    connection.send_result(msg["id"], {})
+
+
+_STEP = vol.Schema(
+    {
+        vol.Required("text"): str,
+        vol.Optional("timer_seconds"): vol.Any(None, vol.All(vol.Coerce(int), vol.Range(min=0, max=7 * 86400))),
+        vol.Optional("group"): vol.Any(None, str),
+    }
+)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "rezeptbuch/recipe/save_version",
+        vol.Required("recipe_id"): int,
+        vol.Optional("label"): vol.Any(None, str),
+        vol.Optional("change_note"): vol.Any(None, str),
+        vol.Optional("servings"): vol.Any(None, vol.All(vol.Coerce(float), vol.Range(min=0, max=500))),
+        vol.Optional("servings_unit"): vol.Any(None, str),
+        vol.Optional("prep_time"): vol.Any(None, vol.All(vol.Coerce(int), vol.Range(min=0))),
+        vol.Optional("cook_time"): vol.Any(None, vol.All(vol.Coerce(int), vol.Range(min=0))),
+        vol.Optional("total_time"): vol.Any(None, vol.All(vol.Coerce(int), vol.Range(min=0))),
+        vol.Required("ingredient_lines"): [str],
+        vol.Required("steps"): [_STEP],
+        vol.Optional("cook_log_id"): vol.Any(None, int),
+        vol.Optional("make_default", default=True): bool,
+    }
+)
+@websocket_api.async_response
+@_with_runtime
+async def ws_recipe_save_version(hass, connection, msg, runtime) -> None:
+    """Bearbeitung speichern – immer als neue Version, das Original bleibt unverändert.
+
+    Schritte ohne timer_seconds bekommen die automatische Timer-Erkennung,
+    timer_seconds 0 schaltet den Timer aus.
+    """
+    steps = []
+    for st in msg["steps"]:
+        text = st["text"].strip()
+        if not text:
+            continue
+        timer = st.get("timer_seconds")
+        steps.append(
+            Step(
+                text=text,
+                timer_seconds=detect_timer_seconds(text) if timer is None else (timer or None),
+                group=(st.get("group") or "").strip() or None,
+            )
+        )
+    data = VersionData(
+        servings=msg.get("servings") or None,
+        servings_unit=(msg.get("servings_unit") or "").strip() or None,
+        prep_time=msg.get("prep_time") or None,
+        cook_time=msg.get("cook_time") or None,
+        total_time=msg.get("total_time") or None,
+        steps=steps,
+    )
+    data = apply_lines(data, msg["ingredient_lines"], None)
+    data = VersionData.from_dict(data.to_dict())  # validieren
+    version_id = await runtime.db.run(
+        versions.create_version,
+        msg["recipe_id"],
+        data,
+        label=msg.get("label"),
+        change_note=msg.get("change_note"),
+        cook_log_id=msg.get("cook_log_id"),
+        user_id=connection.user.id,
+        make_default=msg["make_default"],
+    )
+    await _refresh(runtime)
+    connection.send_result(msg["id"], {"version_id": version_id})
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "rezeptbuch/recipe/reset_original", vol.Required("recipe_id"): int}
+)
+@websocket_api.async_response
+@_with_runtime
+async def ws_recipe_reset_original(hass, connection, msg, runtime) -> None:
+    """Original wieder als Standard verwenden (eigene Versionen bleiben erhalten)."""
+    version_id = await runtime.db.run(versions.reset_to_original, msg["recipe_id"])
+    await _refresh(runtime)
+    connection.send_result(msg["id"], {"default_version_id": version_id})
+
+
+@websocket_api.websocket_command({vol.Required("type"): "rezeptbuch/version/delete", vol.Required("version_id"): int})
+@websocket_api.async_response
+@_with_runtime
+async def ws_version_delete(hass, connection, msg, runtime) -> None:
+    """Eigene Version löschen (wer sie angelegt hat oder Admins; das Original nie)."""
+    version = await runtime.db.run(versions.get_version, msg["version_id"])
+    if version["user_id"] != connection.user.id and not connection.user.is_admin:
+        connection.send_error(msg["id"], websocket_api.ERR_UNAUTHORIZED, "Nur eigene Versionen")
+        return
+    await runtime.db.run(versions.delete_version, msg["version_id"])
+    await _refresh(runtime)
+    connection.send_result(msg["id"], {})
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "rezeptbuch/annotation/delete", vol.Required("annotation_id"): int}
+)
+@websocket_api.async_response
+@_with_runtime
+async def ws_annotation_delete(hass, connection, msg, runtime) -> None:
+    """Notiz löschen (eigene oder als Admin)."""
+
+    def _delete(conn) -> bool:
+        row = conn.execute("SELECT user_id FROM annotations WHERE id = ?", (msg["annotation_id"],)).fetchone()
+        if row is None:
+            raise NotFoundError("Notiz nicht gefunden")
+        if row[0] != connection.user.id and not connection.user.is_admin:
+            return False
+        versions.delete_annotation(conn, msg["annotation_id"])
+        return True
+
+    if not await runtime.db.run(_delete):
+        connection.send_error(msg["id"], websocket_api.ERR_UNAUTHORIZED, "Nur eigene Notizen")
+        return
+    connection.send_result(msg["id"], {})
 
 
 @websocket_api.websocket_command(
@@ -643,6 +794,11 @@ COMMANDS = (
     ws_recipe_annotate,
     ws_recipe_delete,
     ws_recipe_set_cover,
+    ws_recipe_update,
+    ws_recipe_save_version,
+    ws_recipe_reset_original,
+    ws_version_delete,
+    ws_annotation_delete,
     ws_categories,
     ws_tags,
     ws_category_create,

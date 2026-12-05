@@ -14,6 +14,8 @@ import "./views/drafts-view";
 import "./views/import-view";
 import "./views/recipe-list";
 import "./views/recipe-view";
+import "./views/recipe-editor";
+import "./views/cook-mode";
 
 /** Einstieg des Panels (panel_custom, webcomponent "rezeptbuch-panel"). */
 export class RezeptbuchPanel extends LitElement {
@@ -198,7 +200,7 @@ export class RezeptbuchPanel extends LitElement {
     if (!ctx) return html``;
     const { t } = ctx;
     const route = parseRoute(this.route?.path);
-    const active = route.view === "recipe" ? "list" : route.view === "draft" ? "drafts" : route.view;
+    const active = route.view === "recipe" || route.view === "edit" || route.view === "cook" ? "list" : route.view === "draft" ? "drafts" : route.view;
     const nav = (view: "list" | "drafts" | "import", icon: string, label: string) =>
       html`<button aria-current=${active === view ? "page" : "false"} @click=${() => ctx.go({ view } as Route)}>
         <rb-icon .path=${icon}></rb-icon><span class="label">${label}</span>
@@ -233,6 +235,14 @@ export class RezeptbuchPanel extends LitElement {
     switch (route.view) {
       case "recipe":
         return html`<rb-recipe-view .ctx=${ctx} .recipeId=${route.recipeId}></rb-recipe-view>`;
+      case "edit":
+        return html`<rb-recipe-editor
+          .ctx=${ctx}
+          .recipeId=${route.recipeId}
+          .cookLogId=${route.cookLogId ?? null}
+        ></rb-recipe-editor>`;
+      case "cook":
+        return html`<rb-cook-mode .ctx=${ctx} .recipeId=${route.recipeId}></rb-cook-mode>`;
       case "drafts":
         return html`<rb-drafts-view .ctx=${ctx}></rb-drafts-view>`;
       case "draft":

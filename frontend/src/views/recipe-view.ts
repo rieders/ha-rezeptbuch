@@ -1,17 +1,24 @@
 import {
   mdiArrowLeft,
   mdiCartPlus,
+  mdiChefHat,
+  mdiCommentPlusOutline,
   mdiCrop,
+  mdiPencil,
+  mdiRestore,
+  mdiTagMultipleOutline,
   mdiDelete,
   mdiImageEdit,
   mdiImagePlus,
   mdiImageRemove,
+  mdiClose,
   mdiMinus,
   mdiOpenInNew,
   mdiPlus,
   mdiTimerOutline,
 } from "@mdi/js";
 import { LitElement, css, html, nothing } from "lit";
+import "../components/rb-category-picker";
 import "../components/rb-cropper";
 import "../components/rb-icon";
 import "../components/rb-lightbox";
@@ -19,10 +26,13 @@ import "../components/rb-stars";
 import type { PanelContext } from "../context";
 import { formatClock, formatDate, formatMinutes, formatNumber } from "../format";
 import { errorText } from "../i18n";
+import { splitTags } from "../format";
+import { pathTo } from "../categories";
 import { downscale } from "../image";
+import { listFilter } from "../list-filter";
 import { dialogStyles, shared } from "../styles";
 import { timerStore } from "../timers";
-import type { Annotation, Box, Recipe, RecipeImage, VersionDiff } from "../types";
+import type { Annotation, Box, CategoryTree, Recipe, RecipeImage, VersionDiff } from "../types";
 import "./diff-view";
 
 export class RbRecipeView extends LitElement {
@@ -46,6 +56,13 @@ export class RbRecipeView extends LitElement {
     _coverDialog: { state: true },
     _coverPick: { state: true },
     _crop: { state: true },
+    _noteTarget: { state: true },
+    _noteText: { state: true },
+    _catDialog: { state: true },
+    _tree: { state: true },
+    _catSel: { state: true },
+    _tagText: { state: true },
+    _ratingPhoto: { state: true },
   };
   declare ctx: PanelContext;
   declare recipeId: number;
@@ -66,6 +83,13 @@ export class RbRecipeView extends LitElement {
   declare _coverDialog: boolean;
   declare _coverPick: RecipeImage | null;
   declare _crop: RecipeImage | null;
+  declare _noteTarget: { type: "ingredient" | "step"; index: number } | null;
+  declare _noteText: string;
+  declare _catDialog: boolean;
+  declare _tree: CategoryTree | null;
+  declare _catSel: number[];
+  declare _tagText: string;
+  declare _ratingPhoto: File | null;
 
   constructor() {
     super();
@@ -86,6 +110,13 @@ export class RbRecipeView extends LitElement {
     this._coverDialog = false;
     this._coverPick = null;
     this._crop = null;
+    this._noteTarget = null;
+    this._noteText = "";
+    this._catDialog = false;
+    this._tree = null;
+    this._catSel = [];
+    this._tagText = "";
+    this._ratingPhoto = null;
   }
 
   override updated(changed: Map<string, unknown>): void {
@@ -285,6 +316,61 @@ export class RbRecipeView extends LitElement {
         width: auto;
         min-width: 200px;
       }
+      .seg {
+        display: inline-flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+      .seg button[aria-selected="true"],
+      button[aria-pressed="true"] {
+        background: var(--primary-color);
+        border-color: var(--primary-color);
+        color: var(--text-primary-color, #fff);
+      }
+      .crumbs a {
+        color: inherit;
+        text-decoration: none;
+      }
+      .crumbs a:hover {
+        text-decoration: underline;
+      }
+      .crumbs .sep {
+        margin: 0 4px;
+        opacity: 0.6;
+      }
+      .note {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      button.small {
+        min-width: 36px;
+        min-height: 36px;
+        --rb-icon-size: 18px;
+        color: var(--secondary-text-color);
+      }
+      .step-row {
+        display: flex;
+        gap: 4px;
+        align-items: flex-start;
+      }
+      .inline-note {
+        margin-top: 6px;
+      }
+      ul.ingredients li .txt {
+        flex: 1;
+      }
+      @media (max-width: 600px) {
+        .top .lbl {
+          display: none;
+        }
+      }
+      .history img {
+        height: 72px;
+        border-radius: 8px;
+        margin-top: 4px;
+        cursor: zoom-in;
+      }
       .hero-wrap {
         position: relative;
       }
@@ -361,8 +447,14 @@ export class RbRecipeView extends LitElement {
           <rb-icon .path=${mdiArrowLeft}></rb-icon>
         </button>
         <h1>${r.title}</h1>
+        <button class="primary" @click=${() => this.ctx.go({ view: "cook", recipeId: r.id })}>
+          <rb-icon .path=${mdiChefHat}></rb-icon><span class="lbl">${t("cook.start")}</span>
+        </button>
+        <button aria-label=${t("recipe.edit")} @click=${() => this.ctx.go({ view: "edit", recipeId: r.id })}>
+          <rb-icon .path=${mdiPencil}></rb-icon><span class="lbl">${t("recipe.edit")}</span>
+        </button>
         <button ?disabled=${this._busy} @click=${this.addToShopping}>
-          <rb-icon .path=${mdiCartPlus}></rb-icon><span>${t("recipe.shopping")}</span>
+          <rb-icon .path=${mdiCartPlus}></rb-icon><span class="lbl">${t("recipe.shopping")}</span>
         </button>
         ${this.ctx.info?.is_admin
           ? html`<button
@@ -399,8 +491,26 @@ export class RbRecipeView extends LitElement {
         ${data.total_time ? html`<span>${t("recipe.total")}: ${formatMinutes(t, data.total_time)}</span>` : nothing}
       </div>
       <div class="row section">
-        ${r.categories.map((c) => html`<span class="chip">${c.path.join(" › ")}</span>`)}
+        ${r.categories.map(
+          (c) =>
+            html`<nav class="chip crumbs" aria-label=${t("recipe.categories")}>
+              ${c.path.map(
+                (name, i) =>
+                  html`${i ? html`<span class="sep">›</span>` : nothing}<a
+                      href="#"
+                      @click=${(e: Event) => {
+                        e.preventDefault();
+                        this.openCategory(c.id, c.path.length - 1 - i);
+                      }}
+                      >${name}</a
+                    >`,
+              )}
+            </nav>`,
+        )}
         ${r.tags.map((tag) => html`<span class="chip">#${tag}</span>`)}
+        <button @click=${this.openCatDialog}>
+          <rb-icon .path=${mdiTagMultipleOutline}></rb-icon>${t("recipe.assign")}
+        </button>
         ${r.source_url
           ? html`<a class="btn" href=${r.source_url} target="_blank" rel="noopener noreferrer"
               ><rb-icon .path=${mdiOpenInNew}></rb-icon>${t("recipe.source")}</a
@@ -431,7 +541,7 @@ export class RbRecipeView extends LitElement {
             @close=${() => (this._lightbox = null)}
           ></rb-lightbox>`
         : nothing}
-      ${this._coverDialog ? this.renderCoverDialog(r) : nothing}
+      ${this._coverDialog ? this.renderCoverDialog(r) : nothing} ${this._catDialog ? this.renderCatDialog() : nothing}
       ${this._crop?.url
         ? html`<rb-cropper
             .t=${t}
@@ -513,24 +623,36 @@ export class RbRecipeView extends LitElement {
 
   private renderVersions(r: Recipe) {
     const { t } = this.ctx;
-    if (r.versions.length < 2) return nothing;
     const current = r.versions.find((v) => v.id === r.version.id);
+    const def = r.versions.find((v) => v.is_default);
+    const pick = (id: number) => {
+      this._versionId = id;
+      void this.load();
+    };
+    const userId = this.ctx.hass.user?.id;
+    const segmented = r.versions.length <= 4;
     return html`<div class="row section version">
-      <label class="muted" for="version">${t("recipe.version")}</label>
-      <select
-        id="version"
-        @change=${(e: Event) => {
-          this._versionId = Number((e.target as HTMLSelectElement).value);
-          void this.load();
-        }}
-      >
-        ${r.versions.map(
-          (v) =>
-            html`<option value=${String(v.id)} ?selected=${v.id === r.version.id}>
-              ${v.label}${v.is_default ? ` (${t("recipe.default")})` : ""}
-            </option>`,
-        )}
-      </select>
+      <span class="muted">${t("recipe.version")}</span>
+      ${segmented
+        ? html`<div class="seg" role="tablist">
+            ${r.versions.map(
+              (v) =>
+                html`<button role="tab" aria-selected=${v.id === r.version.id} @click=${() => pick(v.id)}>
+                  ${v.label}${v.is_default ? " ★" : ""}
+                </button>`,
+            )}
+          </div>`
+        : html`<select
+            aria-label=${t("recipe.version")}
+            @change=${(e: Event) => pick(Number((e.target as HTMLSelectElement).value))}
+          >
+            ${r.versions.map(
+              (v) =>
+                html`<option value=${String(v.id)} ?selected=${v.id === r.version.id}>
+                  ${v.label}${v.is_default ? ` (${t("recipe.default")})` : ""}
+                </option>`,
+            )}
+          </select>`}
       ${current && !current.is_default
         ? html`<button
             ?disabled=${this._busy}
@@ -538,13 +660,27 @@ export class RbRecipeView extends LitElement {
               this.run(async () => {
                 await this.ctx.api.setDefaultVersion(r.id, current.id);
                 await this.load();
-              })}
+              }, t("recipe.default_set"))}
           >
             ${t("recipe.set_default")}
           </button>`
         : nothing}
+      ${def && !def.is_original
+        ? html`<button
+            ?disabled=${this._busy}
+            @click=${() =>
+              this.run(async () => {
+                await this.ctx.api.resetOriginal(r.id);
+                this._versionId = null;
+                await this.load();
+              }, t("recipe.reset_done"))}
+          >
+            <rb-icon .path=${mdiRestore}></rb-icon>${t("recipe.reset_original")}
+          </button>`
+        : nothing}
       ${!r.version.is_original
         ? html`<button
+            aria-pressed=${this._showDiff}
             @click=${async () => {
               this._showDiff = !this._showDiff;
               if (this._showDiff) await this.run(() => this.loadDiff());
@@ -553,6 +689,84 @@ export class RbRecipeView extends LitElement {
             ${this._showDiff ? t("recipe.hide_diff") : t("recipe.show_diff")}
           </button>`
         : nothing}
+      ${current && !current.is_original && (current.user_id === userId || this.ctx.info?.is_admin)
+        ? html`<button class="danger" ?disabled=${this._busy} @click=${() => this.deleteVersion(current.id)}>
+            ${t("recipe.delete_version")}
+          </button>`
+        : nothing}
+    </div>
+    ${current?.change_note ? html`<p class="muted">${t("recipe.change_note", { note: current.change_note })}</p>` : nothing}`;
+  }
+
+  private async deleteVersion(versionId: number) {
+    const r = this._recipe;
+    if (!r) return;
+    await this.run(async () => {
+      await this.ctx.api.deleteVersion(versionId);
+      this._versionId = null;
+      this._showDiff = false;
+      await this.load();
+    }, this.ctx.t("recipe.version_deleted"));
+  }
+
+  /** Zur Liste, gefiltert nach der angeklickten Ebene des Kategoriepfads. */
+  private async openCategory(categoryId: number, levelsUp: number) {
+    let id = categoryId;
+    if (levelsUp > 0) {
+      const tree = this._tree ?? (await this.ctx.api.categories());
+      const path = pathTo(tree.categories, categoryId);
+      id = path[path.length - 1 - levelsUp]?.id ?? categoryId;
+    }
+    listFilter.category = String(id);
+    listFilter.query = "";
+    this.ctx.go({ view: "list" });
+  }
+
+  private openCatDialog = async () => {
+    const r = this._recipe;
+    if (!r) return;
+    this._catSel = r.categories.map((c) => c.id);
+    this._tagText = r.tags.join(", ");
+    this._catDialog = true;
+    try {
+      this._tree = await this.ctx.api.categories();
+    } catch (err) {
+      this.ctx.toast(errorText(this.ctx.t, this.ctx.fail(err)));
+    }
+  };
+
+  private async saveCategories() {
+    const r = this._recipe;
+    if (!r) return;
+    await this.run(async () => {
+      await this.ctx.api.updateRecipe(r.id, { category_ids: this._catSel, tags: splitTags(this._tagText) });
+      this._catDialog = false;
+      await this.load();
+    }, this.ctx.t("recipe.categories_saved"));
+  }
+
+  private renderCatDialog() {
+    const { t } = this.ctx;
+    return html`<div class="backdrop" @click=${(e: Event) => e.target === e.currentTarget && (this._catDialog = false)}>
+      <div class="dialog" role="dialog" aria-label=${t("recipe.assign")}>
+        <h2>${t("recipe.assign")}</h2>
+        <label>${t("draft.categories")}</label>
+        <rb-category-picker
+          .tree=${this._tree}
+          .selected=${this._catSel}
+          @change=${(e: CustomEvent<number[]>) => (this._catSel = e.detail)}
+        ></rb-category-picker>
+        <label for="tag-text">${t("draft.tags")}</label>
+        <input
+          id="tag-text"
+          .value=${this._tagText}
+          @input=${(e: Event) => (this._tagText = (e.target as HTMLInputElement).value)}
+        />
+        <div class="actions">
+          <button @click=${() => (this._catDialog = false)}>${t("common.cancel")}</button>
+          <button class="primary" ?disabled=${this._busy} @click=${this.saveCategories}>${t("common.save")}</button>
+        </div>
+      </div>
     </div>`;
   }
 
@@ -586,10 +800,81 @@ export class RbRecipeView extends LitElement {
     </div>`;
   }
 
-  private notesFor(r: Recipe, type: Annotation["target_type"], index: number) {
-    return r.annotations
+  private canDeleteNote(a: Annotation): boolean {
+    return a.user_id === this.ctx.hass.user?.id || !!this.ctx.info?.is_admin;
+  }
+
+  private noteLine(a: Annotation) {
+    const { t } = this.ctx;
+    return html`<div class="note" @click=${(e: Event) => e.stopPropagation()}>
+      <span class="grow">${a.text}${a.user_name ? html` <span class="muted">– ${a.user_name}</span>` : nothing}</span>
+      ${this.canDeleteNote(a)
+        ? html`<button class="icon small" aria-label=${t("recipe.delete_note")} @click=${() => this.deleteNote(a.id)}>
+            <rb-icon .path=${mdiClose}></rb-icon>
+          </button>`
+        : nothing}
+    </div>`;
+  }
+
+  private async deleteNote(id: number) {
+    await this.run(async () => {
+      await this.ctx.api.deleteAnnotation(id);
+      await this.load();
+    });
+  }
+
+  /** Notizen an Zutat/Schritt plus Eingabefeld, wenn dafür gerade eine Notiz geschrieben wird. */
+  private notesFor(r: Recipe, type: "ingredient" | "step", index: number) {
+    const { t } = this.ctx;
+    const editing = this._noteTarget?.type === type && this._noteTarget.index === index;
+    return html`${r.annotations
       .filter((a) => a.target_type === type && a.target_index === index)
-      .map((a) => html`<div class="note">${a.text}${a.user_name ? html` – ${a.user_name}` : nothing}</div>`);
+      .map((a) => this.noteLine(a))}
+    ${editing
+      ? html`<div class="row inline-note" @click=${(e: Event) => e.stopPropagation()}>
+          <input
+            class="grow"
+            .value=${this._noteText}
+            placeholder=${t("recipe.note_placeholder")}
+            @input=${(e: Event) => (this._noteText = (e.target as HTMLInputElement).value)}
+            @keydown=${(e: KeyboardEvent) => e.key === "Enter" && this.saveInlineNote(r)}
+          />
+          <button class="primary" ?disabled=${!this._noteText.trim() || this._busy} @click=${() => this.saveInlineNote(r)}>
+            ${t("common.save")}
+          </button>
+          <button @click=${() => (this._noteTarget = null)}>${t("common.cancel")}</button>
+        </div>`
+      : nothing}`;
+  }
+
+  private noteButton(type: "ingredient" | "step", index: number) {
+    return html`<button
+      class="icon small add-note"
+      aria-label=${this.ctx.t("recipe.add_inline_note")}
+      title=${this.ctx.t("recipe.add_inline_note")}
+      @click=${(e: Event) => {
+        e.stopPropagation();
+        this._noteTarget = { type, index };
+        this._noteText = "";
+        void this.updateComplete.then(() =>
+          this.renderRoot.querySelector<HTMLInputElement>(".inline-note input")?.focus(),
+        );
+      }}
+    >
+      <rb-icon .path=${mdiCommentPlusOutline}></rb-icon>
+    </button>`;
+  }
+
+  private async saveInlineNote(r: Recipe) {
+    const target = this._noteTarget;
+    const text = this._noteText.trim();
+    if (!target || !text) return;
+    await this.run(async () => {
+      await this.ctx.api.annotate(r.id, text, { ...target, versionId: r.version.id });
+      this._noteTarget = null;
+      this._noteText = "";
+      await this.load();
+    });
   }
 
   private renderIngredients(r: Recipe) {
@@ -607,6 +892,7 @@ export class RbRecipeView extends LitElement {
               ${ing.note ? html`<span class="muted">(${ing.note})</span>` : nothing}
               ${this.notesFor(r, "ingredient", index)}
             </span>
+            ${this.noteButton("ingredient", index)}
           </li>`;
       })}
     </ul>`;
@@ -621,7 +907,7 @@ export class RbRecipeView extends LitElement {
         group = step.group;
         return html`${header}
           <li>
-            ${step.text}
+            <div class="step-row"><span class="grow">${step.text}</span>${this.noteButton("step", index)}</div>
             ${step.timer_seconds
               ? html`<div>
                   <button
@@ -646,7 +932,14 @@ export class RbRecipeView extends LitElement {
       ${notes.map(
         (a) =>
           html`<div class="note">
-            ${a.text} <span class="muted">– ${a.user_name ?? ""}, ${formatDate(this.ctx.language, a.created)}</span>
+            <span class="grow"
+              >${a.text} <span class="muted">– ${a.user_name ?? ""}, ${formatDate(this.ctx.language, a.created)}</span></span
+            >
+            ${this.canDeleteNote(a)
+              ? html`<button class="icon small" aria-label=${t("recipe.delete_note")} @click=${() => this.deleteNote(a.id)}>
+                  <rb-icon .path=${mdiClose}></rb-icon>
+                </button>`
+              : nothing}
           </div>`,
       )}
       <label for="note">${t("recipe.add_note")}</label>
@@ -717,6 +1010,16 @@ export class RbRecipeView extends LitElement {
         @input=${(e: Event) => (this._comment = (e.target as HTMLInputElement).value)}
       />
       <div class="row section">
+        <label class="btn photo-btn" for="rating-photo">
+          <rb-icon .path=${mdiImagePlus}></rb-icon>${this._ratingPhoto ? this._ratingPhoto.name : t("cook.photo")}
+        </label>
+        <input
+          id="rating-photo"
+          type="file"
+          accept="image/*"
+          hidden
+          @change=${(e: Event) => (this._ratingPhoto = (e.target as HTMLInputElement).files?.[0] ?? null)}
+        />
         <button class="primary" ?disabled=${this._busy} @click=${() => this.submitRating(r)}>
           ${t("common.save")}
         </button>
@@ -730,6 +1033,14 @@ export class RbRecipeView extends LitElement {
                     <span class="muted">${formatDate(language, h.cooked_at ?? h.created)} · ${h.user_name ?? ""}</span>
                     ${h.stars !== null ? html`<rb-stars .value=${h.stars}></rb-stars>` : nothing}
                     ${h.comment ? html`<div>${h.comment}</div>` : nothing}
+                    ${h.photo_url
+                      ? html`<img
+                          src=${h.photo_url}
+                          alt=${t("recipe.cook_photo")}
+                          loading="lazy"
+                          @click=${() => (this._lightbox = { images: [{ url: h.photo_url!, label: h.comment ?? "" }], index: 0 })}
+                        />`
+                      : nothing}
                   </li>`,
               )}
             </ul>`
@@ -742,7 +1053,11 @@ export class RbRecipeView extends LitElement {
       return;
     }
     await this.run(async () => {
-      await this.ctx.api.rate(r.id, this._stars, this._comment.trim(), this._cooked, r.version.id);
+      const { cook_log_id } = await this.ctx.api.rate(r.id, this._stars, this._comment.trim(), this._cooked, r.version.id);
+      if (this._ratingPhoto) {
+        await this.ctx.api.uploadImage("cook_photo", cook_log_id, await downscale(this._ratingPhoto));
+        this._ratingPhoto = null;
+      }
       this._stars = null;
       this._comment = "";
       await this.load();

@@ -1,18 +1,19 @@
-import { mdiClockOutline, mdiMagnify, mdiSilverwareForkKnife } from "@mdi/js";
+import { mdiClockOutline, mdiFileTreeOutline, mdiFilterVariant, mdiMagnify, mdiSilverwareForkKnife } from "@mdi/js";
 import { LitElement, css, html, nothing } from "lit";
-import { categoryColor, placeholderRoot, rootMap } from "../categories";
+import { categoryColor, pathTo, placeholderRoot, rootMap } from "../categories";
 import "../components/rb-cat-icon";
+import "../components/rb-category-tree";
 import "../components/rb-icon";
 import "../components/rb-stars";
-import { type PanelContext, flattenCategories } from "../context";
+import type { PanelContext } from "../context";
 import { formatMinutes } from "../format";
 import { errorText } from "../i18n";
+import { type ListFilter, extraFilterCount, listFilter, listQuery } from "../list-filter";
 import { shared } from "../styles";
 import type { Category, CategoryTree, Draft, RecipeSummary } from "../types";
 
 const PAGE = 60;
-// Filter bleiben beim Wechsel zwischen Ansichten erhalten
-const lastFilter = { query: "", category: "", tag: "", sort: "name" };
+const lastFilter = listFilter;
 
 export class RbRecipeList extends LitElement {
   static override properties = {
@@ -24,6 +25,8 @@ export class RbRecipeList extends LitElement {
     _loading: { state: true },
     _error: { state: true },
     _drafts: { state: true },
+    _showTree: { state: true },
+    _showFilters: { state: true },
   };
   declare ctx: PanelContext;
   declare _items: RecipeSummary[];
@@ -33,6 +36,8 @@ export class RbRecipeList extends LitElement {
   declare _loading: boolean;
   declare _error: string;
   declare _drafts: Draft[];
+  declare _showTree: boolean;
+  declare _showFilters: boolean;
   private _timer: ReturnType<typeof setTimeout> | undefined;
   private _roots = new Map<number, Category>();
 
@@ -45,6 +50,8 @@ export class RbRecipeList extends LitElement {
     this._loading = false;
     this._error = "";
     this._drafts = [];
+    this._showTree = false;
+    this._showFilters = extraFilterCount(listFilter) > 0;
   }
 
   override connectedCallback(): void {
@@ -71,14 +78,9 @@ export class RbRecipeList extends LitElement {
   private async load(reset: boolean) {
     this._loading = true;
     this._error = "";
-    const category = lastFilter.category;
     try {
       const result = await this.ctx.api.list({
-        query: lastFilter.query || undefined,
-        category_id: category && category !== "none" ? Number(category) : undefined,
-        uncategorized: category === "none",
-        tags: lastFilter.tag ? [lastFilter.tag] : [],
-        sort: lastFilter.query && lastFilter.sort === "name" ? "relevance" : lastFilter.sort,
+        ...listQuery(lastFilter),
         limit: PAGE,
         offset: reset ? 0 : this._items.length,
       });
@@ -91,8 +93,9 @@ export class RbRecipeList extends LitElement {
     }
   }
 
-  private setFilter(key: keyof typeof lastFilter, value: string, debounce = false) {
+  private setFilter<K extends keyof ListFilter>(key: K, value: ListFilter[K], debounce = false) {
     lastFilter[key] = value;
+    this.requestUpdate();
     clearTimeout(this._timer);
     if (debounce) this._timer = setTimeout(() => void this.load(true), 300);
     else void this.load(true);
@@ -101,19 +104,88 @@ export class RbRecipeList extends LitElement {
   static override styles = [
     shared,
     css`
-      .filters {
+      .layout {
         display: grid;
-        grid-template-columns: 2fr 1.4fr 1fr 1fr;
-        gap: 8px;
-        margin-bottom: 16px;
+        grid-template-columns: 280px minmax(0, 1fr);
+        gap: 16px;
+        align-items: start;
       }
-      @media (max-width: 800px) {
-        .filters {
-          grid-template-columns: 1fr 1fr;
+      .layout > aside {
+        position: sticky;
+        z-index: 3;
+        top: 0;
+        max-height: calc(100vh - 90px);
+        overflow: auto;
+      }
+      .tree-toggle {
+        display: none;
+      }
+      @media (max-width: 900px) {
+        .layout {
+          grid-template-columns: 1fr;
         }
-        .search {
-          grid-column: 1 / -1;
+        .layout > aside {
+          position: static;
+          max-height: none;
         }
+        .layout > aside.closed {
+          display: none;
+        }
+        .tree-toggle {
+          display: inline-flex;
+        }
+      }
+      .filters {
+        display: flex;
+        gap: 8px;
+        margin-bottom: 8px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .filters .search {
+        flex: 1 1 260px;
+      }
+      .filters select {
+        width: auto;
+      }
+      .more-filters {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      .crumbs {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px;
+        margin: 4px 0 8px;
+      }
+      .crumbs a {
+        color: var(--primary-color);
+        text-decoration: none;
+      }
+      .crumbs .sep {
+        color: var(--secondary-text-color);
+      }
+      .crumbs label {
+        margin: 0 0 0 auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--primary-text-color);
+        font-size: 0.9rem;
+      }
+      .crumbs input {
+        width: 20px;
+        min-height: 20px;
+      }
+      .badge {
+        background: var(--primary-color);
+        color: var(--text-primary-color, #fff);
+        border-radius: 10px;
+        padding: 0 6px;
+        font-size: 0.75rem;
       }
       .search {
         position: relative;
@@ -198,63 +270,140 @@ export class RbRecipeList extends LitElement {
 
   override render() {
     const { t } = this.ctx;
-    const categories = this._tree ? flattenCategories(this._tree.categories) : [];
+    const extra = extraFilterCount(lastFilter);
     return html`
-      <div class="filters">
-        <div class="search">
-          <rb-icon .path=${mdiMagnify}></rb-icon>
-          <input
-            type="search"
-            .value=${lastFilter.query}
-            placeholder=${t("list.search")}
-            aria-label=${t("list.search")}
-            @input=${(e: Event) => this.setFilter("query", (e.target as HTMLInputElement).value, true)}
-          />
-        </div>
-        <select
-          aria-label=${t("list.category")}
-          @change=${(e: Event) => this.setFilter("category", (e.target as HTMLSelectElement).value)}
-        >
-          <option value="" ?selected=${!lastFilter.category}>${t("list.all_categories")}</option>
-          ${categories.map(
-            ({ category, depth }) =>
-              html`<option value=${String(category.id)} ?selected=${lastFilter.category === String(category.id)}>
-                ${" ".repeat(depth)}${category.name} (${category.count_total})
-              </option>`,
-          )}
-          <option value="none" ?selected=${lastFilter.category === "none"}>
-            ${t("list.uncategorized")} (${this._tree?.uncategorized ?? 0})
-          </option>
-        </select>
-        <select
-          aria-label=${t("list.tag")}
-          @change=${(e: Event) => this.setFilter("tag", (e.target as HTMLSelectElement).value)}
-        >
-          <option value="" ?selected=${!lastFilter.tag}>${t("list.all_tags")}</option>
-          ${this._tags.map(
-            (tag) => html`<option value=${tag.name} ?selected=${lastFilter.tag === tag.name}>${tag.name}</option>`,
-          )}
-        </select>
-        <select
-          aria-label=${t("list.sort")}
-          @change=${(e: Event) => this.setFilter("sort", (e.target as HTMLSelectElement).value)}
-        >
-          ${(["name", "rating", "last_cooked", "least_recently_cooked", "new"] as const).map(
-            (s) => html`<option value=${s} ?selected=${lastFilter.sort === s}>${t(`sort.${s}`)}</option>`,
-          )}
-        </select>
+      <div class="layout">
+        <aside class="card ${this._showTree ? "" : "closed"}">
+          <rb-category-tree
+            .ctx=${this.ctx}
+            .tree=${this._tree}
+            .selected=${lastFilter.category}
+            @select=${(e: CustomEvent<string>) => {
+              this.setFilter("category", e.detail);
+              if (window.matchMedia?.("(max-width: 900px)").matches) this._showTree = false;
+            }}
+            @changed=${() => {
+              void this.loadMeta();
+              void this.load(true);
+            }}
+          ></rb-category-tree>
+        </aside>
+        <section>
+          <div class="filters">
+            <button class="tree-toggle" aria-pressed=${this._showTree} @click=${() => (this._showTree = !this._showTree)}>
+              <rb-icon .path=${mdiFileTreeOutline}></rb-icon>${t("list.category")}
+            </button>
+            <div class="search">
+              <rb-icon .path=${mdiMagnify}></rb-icon>
+              <input
+                type="search"
+                .value=${lastFilter.query}
+                placeholder=${t("list.search")}
+                aria-label=${t("list.search")}
+                @input=${(e: Event) => this.setFilter("query", (e.target as HTMLInputElement).value, true)}
+              />
+            </div>
+            <select
+              aria-label=${t("list.sort")}
+              @change=${(e: Event) => this.setFilter("sort", (e.target as HTMLSelectElement).value)}
+            >
+              ${(["name", "rating", "last_cooked", "least_recently_cooked", "new"] as const).map(
+                (s) => html`<option value=${s} ?selected=${lastFilter.sort === s}>${t(`sort.${s}`)}</option>`,
+              )}
+            </select>
+            <button aria-pressed=${this._showFilters} @click=${() => (this._showFilters = !this._showFilters)}>
+              <rb-icon .path=${mdiFilterVariant}></rb-icon>${t("list.filters")}
+              ${extra ? html`<span class="badge">${extra}</span>` : nothing}
+            </button>
+          </div>
+          ${this._showFilters ? this.renderMoreFilters() : nothing} ${this.renderCrumbs()}
+          ${this._error ? html`<p class="error">${this._error}</p>` : nothing} ${this.renderDrafts()}
+          <p class="muted">${t("list.count", { n: this._total })}</p>
+          ${!this._loading && !this._items.length ? html`<p class="muted">${t("list.empty")}</p>` : nothing}
+          <div class="grid">${this._items.map((r) => this.renderTile(r))}</div>
+          ${this._items.length < this._total
+            ? html`<div class="more">
+                <button ?disabled=${this._loading} @click=${() => this.load(false)}>${t("common.load_more")}</button>
+              </div>`
+            : nothing}
+          ${this._loading ? html`<p class="muted">${t("common.loading")}</p>` : nothing}
+        </section>
       </div>
-      ${this._error ? html`<p class="error">${this._error}</p>` : nothing} ${this.renderDrafts()}
-      <p class="muted">${t("list.count", { n: this._total })}</p>
-      ${!this._loading && !this._items.length ? html`<p class="muted">${t("list.empty")}</p>` : nothing}
-      <div class="grid">${this._items.map((r) => this.renderTile(r))}</div>
-      ${this._items.length < this._total
-        ? html`<div class="more">
-            <button ?disabled=${this._loading} @click=${() => this.load(false)}>${t("common.load_more")}</button>
-          </div>`
-        : nothing}
-      ${this._loading ? html`<p class="muted">${t("common.loading")}</p>` : nothing}
     `;
+  }
+
+  private renderMoreFilters() {
+    const { t } = this.ctx;
+    return html`<div class="more-filters">
+      <select aria-label=${t("list.tag")} @change=${(e: Event) => this.setFilter("tag", (e.target as HTMLSelectElement).value)}>
+        <option value="" ?selected=${!lastFilter.tag}>${t("list.all_tags")}</option>
+        ${this._tags.map(
+          (tag) => html`<option value=${tag.name} ?selected=${lastFilter.tag === tag.name}>${tag.name}</option>`,
+        )}
+      </select>
+      <select
+        aria-label=${t("list.min_stars")}
+        @change=${(e: Event) => this.setFilter("minStars", (e.target as HTMLSelectElement).value)}
+      >
+        <option value="" ?selected=${!lastFilter.minStars}>${t("list.any_stars")}</option>
+        ${["3", "4", "4.5"].map(
+          (v) =>
+            html`<option value=${v} ?selected=${lastFilter.minStars === v}>
+              ${t("list.min_stars_value", { n: v.replace(".", this.ctx.language === "de" ? "," : ".") })}
+            </option>`,
+        )}
+      </select>
+      <select
+        aria-label=${t("list.cooked_filter")}
+        @change=${(e: Event) => this.setFilter("cooked", (e.target as HTMLSelectElement).value)}
+      >
+        <option value="" ?selected=${!lastFilter.cooked}>${t("list.cooked_any")}</option>
+        <option value="never" ?selected=${lastFilter.cooked === "never"}>${t("list.never_cooked")}</option>
+        ${["30", "90", "180", "365"].map(
+          (d) =>
+            html`<option value=${d} ?selected=${lastFilter.cooked === d}>${t("list.not_cooked_days", { n: d })}</option>`,
+        )}
+      </select>
+    </div>`;
+  }
+
+  /** Breadcrumbs der gewählten Kategorie und „Unterkategorien einbeziehen“. */
+  private renderCrumbs() {
+    const { t } = this.ctx;
+    const cat = lastFilter.category;
+    if (!cat || cat === "none") {
+      return cat === "none"
+        ? html`<nav class="crumbs">
+            <a href="#" @click=${(e: Event) => this.crumb(e, "")}>${t("list.all_categories")}</a>
+            <span class="sep">›</span><span>${t("list.uncategorized")}</span>
+          </nav>`
+        : nothing;
+    }
+    const path = this._tree ? pathTo(this._tree.categories, Number(cat)) : [];
+    const current = path[path.length - 1];
+    return html`<nav class="crumbs" aria-label=${t("list.breadcrumbs")}>
+      <a href="#" @click=${(e: Event) => this.crumb(e, "")}>${t("list.all_categories")}</a>
+      ${path.map((c, i) =>
+        i === path.length - 1
+          ? html`<span class="sep">›</span><strong>${c.name}</strong>`
+          : html`<span class="sep">›</span><a href="#" @click=${(e: Event) => this.crumb(e, String(c.id))}>${c.name}</a>`,
+      )}
+      ${current?.children.length
+        ? html`<label>
+            <input
+              type="checkbox"
+              .checked=${lastFilter.includeSub}
+              @change=${(e: Event) => this.setFilter("includeSub", (e.target as HTMLInputElement).checked)}
+            />
+            ${t("list.include_sub")}
+          </label>`
+        : nothing}
+    </nav>`;
+  }
+
+  private crumb(e: Event, value: string) {
+    e.preventDefault();
+    this.setFilter("category", value);
   }
 
   /** Offene Entwürfe: z. B. hochgeladene, noch nicht ausgewertete Fotos. */

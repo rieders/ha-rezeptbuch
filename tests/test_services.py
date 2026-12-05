@@ -281,6 +281,22 @@ async def test_rate_recipe_multi_user(hass: HomeAssistant, rb_entry: MockConfigE
     assert err.value.translation_key == "invalid_input"
 
 
+async def test_rate_recipe_with_photo(hass: HomeAssistant, rb_entry: MockConfigEntry, tmp_path: Path) -> None:
+    """Foto vom eigenen Ergebnis über die Aktion."""
+    rid = await add_recipe(rb_entry)
+    photo_dir = tmp_path / "www"
+    photo_dir.mkdir()
+    buf = BytesIO()
+    Image.new("RGB", (64, 48), (200, 100, 50)).save(buf, format="JPEG")
+    (photo_dir / "ergebnis.jpg").write_bytes(buf.getvalue())
+    hass.config.allowlist_external_dirs = {str(photo_dir)}
+    result = await call(hass, "rate_recipe", {"recipe_id": rid, "stars": 5, "photo": str(photo_dir / "ergebnis.jpg")})
+    entry = await rb_entry.runtime_data.db.run(ratings.get_cook_log, result["cook_log_id"])
+    assert entry["photo"] and rb_entry.runtime_data.storage.image_path(entry["photo"]).is_file()
+    with pytest.raises(ServiceValidationError):
+        await call(hass, "rate_recipe", {"recipe_id": rid, "stars": 5, "photo": str(tmp_path / "secrets.yaml")})
+
+
 async def test_categories_and_delete(hass: HomeAssistant, rb_entry: MockConfigEntry) -> None:
     rid = await add_recipe(rb_entry)
     kuchen = await cat_id(rb_entry, "Kuchen")

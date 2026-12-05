@@ -60,3 +60,56 @@ export function categoryColor(category: Category | null): string {
   if (category.color && /^#[0-9a-f]{3,8}$/i.test(category.color)) return category.color;
   return FALLBACK_COLORS[category.id % FALLBACK_COLORS.length];
 }
+
+export interface MoveTarget {
+  parentId: number | null;
+  /** Position unter den Geschwistern ohne die verschobene Kategorie */
+  position: number;
+}
+
+function siblings(nodes: Category[], parentId: number | null): Category[] {
+  if (parentId === null) return nodes;
+  return nodeMap(nodes).get(parentId)?.children ?? [];
+}
+
+/** Ziel beim Ablegen per Drag & Drop: vor/nach `targetId` oder hinein. null = nicht erlaubt. */
+export function dropTarget(
+  nodes: Category[],
+  dragId: number,
+  targetId: number | null,
+  mode: "before" | "after" | "inside",
+): MoveTarget | null {
+  if (dragId === targetId) return null;
+  if (targetId === null) {
+    // auf die oberste Ebene ans Ende
+    return { parentId: null, position: nodes.filter((c) => c.id !== dragId).length };
+  }
+  const target = nodeMap(nodes).get(targetId);
+  if (!target) return null;
+  if (mode === "inside") {
+    if (!canMove(nodes, dragId, targetId)) return null;
+    return { parentId: targetId, position: target.children.filter((c) => c.id !== dragId).length };
+  }
+  const parentId = target.parent_id;
+  if (!canMove(nodes, dragId, parentId)) return null;
+  const list = siblings(nodes, parentId).filter((c) => c.id !== dragId);
+  const idx = list.findIndex((c) => c.id === targetId);
+  return { parentId, position: mode === "before" ? idx : idx + 1 };
+}
+
+/** Innerhalb der Geschwister nach oben (-1) oder unten (+1) – Touch-/Tastatur-Ersatz für Drag & Drop. */
+export function shiftTarget(nodes: Category[], id: number, delta: -1 | 1): MoveTarget | null {
+  const node = nodeMap(nodes).get(id);
+  if (!node) return null;
+  const list = siblings(nodes, node.parent_id);
+  const next = list.findIndex((c) => c.id === id) + delta;
+  if (next < 0 || next >= list.length) return null;
+  return { parentId: node.parent_id, position: next };
+}
+
+/** Mögliche neue Elternkategorien (Zyklen ausgeschlossen); null = oberste Ebene. */
+export function moveParents(nodes: Category[], id: number): (Category | null)[] {
+  const out: (Category | null)[] = [null];
+  for (const node of nodeMap(nodes).values()) if (canMove(nodes, id, node.id)) out.push(node);
+  return out;
+}

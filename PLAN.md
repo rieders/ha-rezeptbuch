@@ -11,57 +11,34 @@ dann committen und pushen, kurze Zusammenfassung.
 | 3 | Foto-Import über ai_task | ✅ |
 | 4 | Einrichtung, Optionen, Aktionen, Entitäten, Diagnose | ✅ |
 | 6+7 | WebSocket-API, HTTP-Views, Panel (Grundumfang) | ✅ |
-| – | Smoke-Test im echten HA (`docs/smoke-test.md`) | ⏳ läuft |
-| 7b | Panel vervollständigen, mit Fehlerbehebungen aus dem Smoke-Test | offen |
+| – | Smoke-Test im echten HA (`docs/smoke-test.md`) | ✅ Fehler behoben, erneuter Test steht aus |
+| 7b | Panel vervollständigen, mit Fehlerbehebungen aus dem Smoke-Test | ✅ |
 | 5 | Angebote & Einkauf (Marktguru) | offen |
 | 8 | Tests vervollständigen | offen |
 | 9 | README, Export/Backup | offen |
 
-## 7b – Panel vervollständigen
+## 7b – Panel vervollständigen ✅
 
-Zuerst die Fehler aus dem Smoke-Test beheben, dann alles in einem Rutsch.
+Umgesetzt (Fehlerbehebungen aus dem Smoke-Test in 0.2.0, danach der Rest):
 
-### Rezept bearbeiten und Versionen
-- Editor für bestehende Rezepte (Titel, Portionen, Zeiten, Zutaten, Schritte inkl. Timer,
-  Kategorien, Tags). Speichern erzeugt immer eine **neue Version** mit Label (Standard
-  „Meine Version“) und Änderungsnotiz; das Original bleibt unverändert.
-- Versionsumschalter im Rezept: Original | Meine Version | ältere Versionen.
-- Diff zum Original (farbig, z. B. „Zucker 200 g → 150 g“, gestrichen/neu).
-- „Als Standard setzen“ und „Auf Original zurücksetzen“.
-- Inline-Notizen direkt an einzelnen Zutaten und Schritten (ohne neue Version);
-  das Backend kann das schon, im Panel gibt es bisher nur Notizen zum ganzen Rezept.
-
-### Kategorieverwaltung
-- Kategoriebaum in der Seitenleiste des Panels, auf- und zuklappbar, mit Rezeptanzahl
-  inklusive Unterkategorien, Icon und Farbe.
-- Anlegen, Umbenennen, Icon und Farbe ändern, Löschen (Rezepte wandern zur Elternkategorie
-  bzw. „Ohne Kategorie“).
-- Verschieben und Umsortieren per Drag & Drop mit Zyklusprüfung; Verschieben und Löschen
-  nur für Admins, serverseitig geprüft.
-- Breadcrumbs (Backen › Kuchen › Obstkuchen).
-- Kategorien im Rezept zuweisen (nicht nur im Entwurf).
-
-### Kochmodus
-- Vollbild, ein Schritt pro Bildschirm, große Schrift.
-- Weiter/zurück per Wischen und Pfeiltasten.
-- Abhakbare Zutatenliste.
-- Timer aus den Schritten (vorhandene Timer-Logik wiederverwenden).
-- Wake Lock; falls nicht unterstützt, sichtbarer Hinweis bzw. Fallback.
-- Nach dem letzten Schritt: Dialog „Wie war's?“ mit Sternen, Text und Option „Änderungen als
-  neue Version speichern“ (Version mit dem cook_log-Eintrag verknüpft).
-- Gut bedienbar auf dem Tablet im Querformat und in der Companion-App.
-
-### Weitere Lücken aus dem Abgleich mit dem Auftrag
-- **Listenfilter** für mindestens n Sterne, nie gekocht und lange nicht gekocht. Das Backend
-  (`recipes/list`) kann das schon, das Panel bietet bisher nur Kategorie, Tag und Sortierung.
-- **Schalter „Unterkategorien einbeziehen“** beim Kategorie-Filter. Das Backend kann das,
-  im Panel ist es fest eingeschaltet.
-- **Import-Tab „Manuell“**: Die Entwurfs-Tabelle kennt die Quelle `manual`, aber es fehlen
-  ein WebSocket-Befehl zum Anlegen eines leeren Entwurfs und der Tab im Import-Dialog.
-- **Foto vom eigenen Ergebnis zur Bewertung**: Die Spalte `cook_log.photo` gibt es, aber
-  WebSocket-Befehl, Aktion und Panel bieten keinen Upload an.
-- **Titel in der Seitenleiste**: Laut Auftrag „Rezepte“, umgesetzt ist „Rezeptbuch“.
-  Bitte entscheiden.
+- **Rezept bearbeiten** (`/rezept/<id>/bearbeiten`): Titel, Beschreibung, Portionen, Zeiten,
+  Zutaten, Schritte mit Timer (leer = automatisch erkennen, 0 = kein Timer), Kategorien, Tags.
+  Inhaltliche Änderungen ergeben immer eine neue Version (Label, Standard „Meine Version“,
+  Änderungsnotiz); Titel, Kategorien und Tags werden direkt am Rezept geändert.
+- **Versionen**: Umschalter, farbiger Diff zum Original, „Als Standard verwenden“,
+  „Auf Original zurücksetzen“, eigene Versionen löschen (Ersteller oder Admin).
+- **Inline-Notizen** an Zutaten und Schritten; eigene Notizen löschen (Admins alle).
+- **Kategoriebaum** als Seitenleiste der Liste (auf dem Handy aufklappbar): Anzahl inkl.
+  Unterkategorien, Icon, Farbe, Breadcrumbs, „Unterkategorien einbeziehen“. Verwalten:
+  anlegen, umbenennen, Icon/Farbe; Verschieben per Drag & Drop, Pfeilen oder
+  „Verschieben nach …“ (Touch), Löschen – Verschieben und Löschen nur für Admins.
+- **Kategorien & Tags im Rezept** zuweisen; Breadcrumbs führen zur gefilterten Liste.
+- **Kochmodus** (`/rezept/<id>/kochen`): Vollbild, ein Schritt pro Seite, Wischen und
+  Pfeiltasten, abhakbare Zutaten, Timer, Wake Lock mit Hinweis, „Wie war's?“ mit Sternen,
+  Text, Foto und „Änderungen als neue Version speichern“ (mit dem Kochvorgang verknüpft).
+- **Listenfilter**: Tag, Mindestbewertung, nie bzw. seit n Tagen nicht gekocht.
+- **Import-Tab „Manuell“** und **Foto vom Ergebnis** (Panel und Aktion `rate_recipe`, Feld `photo`).
+- **Titel in der Seitenleiste**: bleibt „Rezeptbuch“ (entschieden).
 
 ## 5 – Angebote & Einkauf (Aldi, Lidl & Co.)
 

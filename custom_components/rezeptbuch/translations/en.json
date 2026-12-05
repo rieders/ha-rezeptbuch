@@ -304,6 +304,10 @@
         "servings": {
           "name": "Servings",
           "description": "Scale to this number of servings."
+        },
+        "photo": {
+          "name": "Photo",
+          "description": "Optional: path to a photo of the result (must be in allowlist_external_dirs)."
         }
       }
     },

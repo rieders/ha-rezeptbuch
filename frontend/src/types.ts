@@ -66,6 +66,8 @@ export interface VersionData {
 
 export interface VersionInfo {
   id: number;
+  user_id: string;
+  cook_log_id: number | null;
   version_no: number;
   label: string;
   is_original: boolean;
@@ -77,6 +79,7 @@ export interface VersionInfo {
 
 export interface Annotation {
   id: number;
+  user_id: string;
   version_id: number | null;
   target_type: "recipe" | "ingredient" | "step";
   target_index: number | null;
@@ -136,6 +139,8 @@ export interface Recipe {
     per_user: { user_id: string; user_name: string | null; avg_stars: number | null; rating_count: number }[];
   };
   history: HistoryEntry[];
+  /** unskalierte Daten für den Editor */
+  edit: { ingredient_lines: string[]; steps: Step[] };
 }
 
 export interface RecipeImage {

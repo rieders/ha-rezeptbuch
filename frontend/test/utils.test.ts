@@ -14,13 +14,16 @@ describe("Router", () => {
     ["/entwurf/3", { view: "draft", draftId: 3 }],
     ["/entwurf/0", { view: "drafts" }],
     ["/import", { view: "import" }],
+    ["/rezept/4/bearbeiten", { view: "edit", recipeId: 4, cookLogId: null }],
+    ["/rezept/4/bearbeiten/9", { view: "edit", recipeId: 4, cookLogId: 9 }],
+    ["/rezept/4/kochen", { view: "cook", recipeId: 4 }],
     ["/unbekannt", { view: "list" }],
   ])("%s", (path, route) => {
     expect(parseRoute(path)).toEqual(route);
   });
 
   it("baut Pfade zurück", () => {
-    for (const path of ["/rezept/5", "/entwuerfe", "/entwurf/7", "/import", ""]) {
+    for (const path of ["/rezept/5", "/entwuerfe", "/entwurf/7", "/import", "", "/rezept/5/kochen", "/rezept/5/bearbeiten/2"]) {
       expect(routePath(parseRoute(path))).toBe(path);
     }
   });

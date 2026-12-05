@@ -25,7 +25,7 @@ from .coordinator import recipe_summary
 from .db import ConflictError, DatabaseError, NotFoundError, categories as cats, ratings, recipes
 from .draft_actions import async_confirm_draft
 from .errors import AiTaskFailed, FetchFailed, RezeptbuchError
-from .images import async_delete_images
+from .images import async_delete_images, async_store_image
 from .importer.photo import async_import_photos
 from .importer.url import async_import_url
 from .models import ValidationError, VersionData
@@ -122,6 +122,7 @@ SCHEMAS: dict[str, vol.Schema] = {
             vol.Optional("comment"): cv.string,
             vol.Optional("cooked", default=True): cv.boolean,
             vol.Optional("servings"): vol.All(vol.Coerce(float), vol.Range(min=0.25, max=500)),
+            vol.Optional("photo"): cv.string,
         }
     ),
     SERVICE_ADD_TO_SHOPPING_LIST: vol.Schema(
@@ -394,15 +395,24 @@ async def _random_recipe(call: ServiceCall, runtime: RezeptbuchRuntime) -> Servi
 
 
 async def _rate_recipe(call: ServiceCall, runtime: RezeptbuchRuntime) -> ServiceResponse:
-    entry_id = await runtime.db.run(
-        ratings.add_cook_log,
-        call.data["recipe_id"],
-        stars=call.data.get("stars"),
-        comment=call.data.get("comment"),
-        cooked=call.data["cooked"],
-        servings=call.data.get("servings"),
-        user_id=call.context.user_id,
-    )
+    photo: str | None = None
+    if call.data.get("photo"):  # Foto vom eigenen Ergebnis
+        data = await _read_photo(call.hass, call.data["photo"])
+        photo = await async_store_image(call.hass, runtime.storage, data)
+    try:
+        entry_id = await runtime.db.run(
+            ratings.add_cook_log,
+            call.data["recipe_id"],
+            stars=call.data.get("stars"),
+            comment=call.data.get("comment"),
+            cooked=call.data["cooked"],
+            servings=call.data.get("servings"),
+            photo=photo,
+            user_id=call.context.user_id,
+        )
+    except Exception:
+        await async_delete_images(call.hass, runtime.storage, [photo] if photo else [])
+        raise
     stats = await runtime.db.run(ratings.recipe_stats, call.data["recipe_id"])
     await _refresh(call.hass, runtime)
     return {"cook_log_id": entry_id, "avg_stars": stats["avg_stars"], "rating_count": stats["rating_count"]}

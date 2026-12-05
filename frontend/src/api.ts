@@ -14,11 +14,29 @@ import type {
 export interface ListQuery {
   query?: string;
   category_id?: number | null;
+  include_subcategories?: boolean;
   uncategorized?: boolean;
   tags?: string[];
+  min_stars?: number | null;
+  never_cooked?: boolean;
+  not_cooked_days?: number | null;
   sort?: string;
   limit?: number;
   offset?: number;
+}
+
+export interface VersionInput {
+  label?: string | null;
+  change_note?: string | null;
+  servings: number | null;
+  servings_unit: string | null;
+  prep_time: number | null;
+  cook_time: number | null;
+  total_time: number | null;
+  ingredient_lines: string[];
+  steps: { text: string; timer_seconds: number | null; group?: string | null }[];
+  cook_log_id?: number | null;
+  make_default?: boolean;
 }
 
 export type ImportResult =
@@ -51,7 +69,7 @@ export class Api {
   }
   list(q: ListQuery) {
     const data: Record<string, unknown> = { ...q };
-    for (const k of Object.keys(data)) if (data[k] === undefined || data[k] === "") delete data[k];
+    for (const k of Object.keys(data)) if (data[k] === undefined || data[k] === "" || data[k] === null) delete data[k];
     return this.ws<{ total: number; items: RecipeSummary[] }>("recipes/list", data);
   }
   recipe(recipeId: number, versionId?: number | null, servings?: number | null) {
@@ -68,7 +86,7 @@ export class Api {
     return this.ws("recipe/set_default_version", { recipe_id: recipeId, version_id: versionId });
   }
   rate(recipeId: number, stars: number | null, comment: string, cooked: boolean, versionId?: number) {
-    return this.ws("recipe/rate", {
+    return this.ws<{ cook_log_id: number }>("recipe/rate", {
       recipe_id: recipeId,
       stars,
       comment: comment || null,
@@ -76,8 +94,48 @@ export class Api {
       ...(versionId ? { version_id: versionId } : {}),
     });
   }
-  annotate(recipeId: number, text: string) {
-    return this.ws("recipe/annotate", { recipe_id: recipeId, text });
+  annotate(
+    recipeId: number,
+    text: string,
+    target?: { type: "ingredient" | "step"; index: number; versionId: number } | null,
+  ) {
+    return this.ws("recipe/annotate", {
+      recipe_id: recipeId,
+      text,
+      ...(target ? { target_type: target.type, target_index: target.index, version_id: target.versionId } : {}),
+    });
+  }
+  deleteAnnotation(annotationId: number) {
+    return this.ws("annotation/delete", { annotation_id: annotationId });
+  }
+  updateRecipe(recipeId: number, changes: { title?: string; description?: string; category_ids?: number[]; tags?: string[] }) {
+    return this.ws("recipe/update", { recipe_id: recipeId, ...changes });
+  }
+  saveVersion(recipeId: number, data: VersionInput) {
+    return this.ws<{ version_id: number }>("recipe/save_version", { recipe_id: recipeId, ...data });
+  }
+  resetOriginal(recipeId: number) {
+    return this.ws("recipe/reset_original", { recipe_id: recipeId });
+  }
+  deleteVersion(versionId: number) {
+    return this.ws("version/delete", { version_id: versionId });
+  }
+  createCategory(name: string, parentId: number | null, icon?: string | null, color?: string | null) {
+    return this.ws<{ category_id: number }>("category/create", {
+      name,
+      parent_id: parentId,
+      ...(icon ? { icon } : {}),
+      ...(color ? { color } : {}),
+    });
+  }
+  updateCategory(categoryId: number, changes: { name?: string; icon?: string; color?: string }) {
+    return this.ws("category/update", { category_id: categoryId, ...changes });
+  }
+  moveCategory(categoryId: number, parentId: number | null, position: number | null) {
+    return this.ws("category/move", { category_id: categoryId, parent_id: parentId, position });
+  }
+  deleteCategory(categoryId: number) {
+    return this.ws<{ moved_recipes?: number }>("category/delete", { category_id: categoryId });
   }
   deleteRecipe(recipeId: number) {
     return this.ws("recipe/delete", { recipe_id: recipeId });
